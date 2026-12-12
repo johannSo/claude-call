@@ -7,7 +7,15 @@ Claude ruft dich an. Claude Call ist ein selbst gehosteter Server, der sich per 
 - Push ans Handy über UnifiedPush (z. B. ntfy), kein Firebase
 - Anmeldung von Claude Code per OAuth 2.1 oder mit statischem Token
 
-Die Android-App ist noch nicht gebaut. Bis dahin simuliert `fakephone` ein Handy.
+Die Android-App liegt unter [`android/`](android/) (Kotlin, Jetpack Compose, ab Android 10). Sie braucht keine Google-Dienste.
+
+## Handy einrichten
+
+1. Einen UnifiedPush-Verteiler installieren, z. B. [ntfy aus F-Droid](https://f-droid.org/packages/io.heckel.ntfy/), und ihn einmal öffnen.
+2. Claude Call installieren (`android/app/build/outputs/apk/…` nach dem Bauen) und öffnen.
+3. In der Weboberfläche unter „Handys" einen Kopplungscode erzeugen und den QR-Code scannen, oder Adresse und Code von Hand eingeben. Im Heimnetz reicht die IP, auch mit `http://`.
+4. Die Checkliste in der App abarbeiten: Benachrichtigungen, Mikrofon, Anrufe im Vollbild, Akku-Optimierung für Claude Call und für den Verteiler aus. Erst dann klingelt das Handy zuverlässig, auch gesperrt und im Standby.
+5. „Testanruf anfordern": Der Echo-Bot ruft an und wiederholt, was du sagst.
 
 ## Starten
 
@@ -68,6 +76,16 @@ Tests, mit lokal vorhandenen Modellen auch die Sprach- und Ende-zu-Ende-Tests:
 ```bash
 CLAUDE_CALL_TEST_MODELS=$PWD/data/models go test ./...
 ```
+
+Android-App (JDK 21 und Android-SDK mit Plattform 37):
+
+```bash
+cd android
+./gradlew test assembleDebug           # Unit-Tests und APK
+./gradlew connectedDebugAndroidTest    # Opus-Tests auf Gerät oder Emulator
+```
+
+Im Emulator erreicht die App den Server auf dem Rechner unter `http://10.0.2.2:8080`.
 
 Simuliertes Handy: unter „Handys" einen Kopplungscode erzeugen, dann
 

@@ -98,6 +98,29 @@ func (s *Store) ListCalls(ctx context.Context, limit, offset int) ([]*CallRecord
 	return out, total, rows.Err()
 }
 
+// ListCallsForDevice lists the calls of one device, newest first.
+func (s *Store) ListCallsForDevice(ctx context.Context, deviceID string, limit, offset int) ([]*CallRecord, int, error) {
+	var total int
+	if err := s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM calls WHERE device_id = ?`, deviceID).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	rows, err := s.DB.QueryContext(ctx, `SELECT `+callCols+` FROM calls c LEFT JOIN devices d ON d.id = c.device_id
+		WHERE c.device_id = ? ORDER BY c.created_at DESC LIMIT ? OFFSET ?`, deviceID, limit, offset)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	out := []*CallRecord{}
+	for rows.Next() {
+		c, err := scanCall(rows)
+		if err != nil {
+			return nil, 0, err
+		}
+		out = append(out, c)
+	}
+	return out, total, rows.Err()
+}
+
 // CountCallsSince counts MCP calls created after t (for rate limiting).
 func (s *Store) CountCallsSince(ctx context.Context, t time.Time) (int, error) {
 	var n int

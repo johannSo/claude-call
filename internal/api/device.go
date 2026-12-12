@@ -3,9 +3,11 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -13,6 +15,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/johannSo/claude-call/internal/call"
+	"github.com/johannSo/claude-call/internal/push"
 	"github.com/johannSo/claude-call/internal/store"
 )
 
@@ -97,6 +100,62 @@ func (a *API) handleDeviceActiveCall(w http.ResponseWriter, r *http.Request, d *
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"call": c.Snapshot()})
+}
+
+// handleDeviceTestPush sends a test push to the calling device, so the app can check the
+// whole push path right after registering its endpoint.
+func (a *API) handleDeviceTestPush(w http.ResponseWriter, r *http.Request, d *store.Device) {
+	if err := a.Push.Send(r.Context(), d, push.Message{Type: "test"}, time.Minute, false); err != nil {
+		a.Bus.Publish("devices", nil)
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	a.Bus.Publish("devices", nil)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// handleDeviceTestCall rings the calling device with the echo bot.
+func (a *API) handleDeviceTestCall(w http.ResponseWriter, r *http.Request, d *store.Device) {
+	c, err := a.Calls.StartTestCall(context.WithoutCancel(r.Context()), d.ID)
+	if err != nil {
+		code := http.StatusBadRequest
+		if errors.Is(err, call.ErrBusy) {
+			code = http.StatusConflict
+		}
+		writeErr(w, code, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, c.Snapshot())
+}
+
+func (a *API) handleDeviceListCalls(w http.ResponseWriter, r *http.Request, d *store.Device) {
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	calls, total, err := a.Store.ListCallsForDevice(r.Context(), d.ID, limit, max(0, offset))
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"calls": calls, "total": total})
+}
+
+// handleDeviceGetCall returns one of the device's calls with its transcript.
+func (a *API) handleDeviceGetCall(w http.ResponseWriter, r *http.Request, d *store.Device) {
+	id := r.PathValue("id")
+	rec, err := a.Store.GetCall(r.Context(), id)
+	if err != nil || rec.DeviceID != d.ID {
+		writeErr(w, http.StatusNotFound, "Anruf nicht gefunden")
+		return
+	}
+	lines, err := a.Store.Transcript(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"call": rec, "transcript": lines})
 }
 
 func (a *API) deviceCall(w http.ResponseWriter, r *http.Request, d *store.Device) (*call.Call, bool) {

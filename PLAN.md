@@ -136,6 +136,8 @@ App (Geräte-Token):
 - `PUT /api/v1/devices/me/push` → `{endpoint, p256dh, auth}` (vom UnifiedPush-Connector; ein neuer Endpunkt überschreibt den alten, `410 Gone` beim Versand markiert das Gerät als „Push kaputt“)
 - `POST /api/v1/calls/{id}/accept|decline|hangup`
 - `GET /api/v1/calls/{id}/audio` (WebSocket)
+- `POST /api/v1/devices/me/test-push`, `POST /api/v1/devices/me/test-call` (Echo-Bot)
+- `GET /api/v1/devices/me/calls?limit&offset`, `GET /api/v1/devices/me/calls/active`, `GET /api/v1/devices/me/calls/{id}` (nur eigene Anrufe, mit Transkript)
 
 **WebSocket-Protokoll** (Binärrahmen = Audio im ausgehandelten Codec, Textrahmen = JSON)
 - App → Server: `{"t":"hello","codec":"opus","rate":48000}`, `{"t":"mute","on":true}`, `{"t":"playback_progress","utt":"u3","ms":1840}`, `{"t":"hangup"}`

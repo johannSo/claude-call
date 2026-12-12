@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Claude Call talks only to the server you paired with. In a home network that is often a bare IP
+  over http:// and ws:// (no domain, no TLS), and the address is only known at pairing time, so
+  cleartext cannot be limited to a fixed domain here. The app itself never contacts any other host.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+            <!-- Self-signed certificates installed by the user (e.g. a home CA). -->
+            <certificates src="user" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

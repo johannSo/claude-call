@@ -1,0 +1,44 @@
+services:
+  claude-call:
+    build: .
+    image: claude-call:latest
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      # Adresse, unter der Handy und Claude Code den Server erreichen.
+      # Im Heimnetz reicht die IP des Rechners, sonst z. B. https://call.example.com
+      CLAUDE_CALL_PUBLIC_URL: http://192.168.1.20:8080
+      # Passwort für die Weboberfläche, mindestens 8 Zeichen. Ohne startet der Server nicht.
+      CLAUDE_CALL_ADMIN_PASSWORD: ""
+      # Lädt Silero VAD, Parakeet Ultra und Thorsten beim ersten Start (~720 MB).
+      CLAUDE_CALL_AUTO_DOWNLOAD: "true"
+    volumes:
+      - claude-call-data:/data
+
+  # Eigener ntfy-Server als UnifiedPush-Verteiler (statt ntfy.sh).
+  # In der ntfy-App auf dem Handy dann diesen Server eintragen.
+  # ntfy:
+  #   image: binwiederhier/ntfy
+  #   command: serve
+  #   restart: unless-stopped
+  #   environment:
+  #     NTFY_BASE_URL: https://ntfy.example.com
+  #     NTFY_UPSTREAM_BASE_URL: https://ntfy.sh
+  #   ports:
+  #     - "8081:80"
+  #   volumes:
+  #     - ntfy-cache:/var/cache/ntfy
+
+  # Cloudflare Tunnel, damit Handy und Claude Code den Server auch von unterwegs erreichen.
+  # CLAUDE_CALL_PUBLIC_URL dann auf die Tunnel-Adresse setzen.
+  # cloudflared:
+  #   image: cloudflare/cloudflared
+  #   command: tunnel run
+  #   restart: unless-stopped
+  #   environment:
+  #     TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN}
+
+volumes:
+  claude-call-data:
+  # ntfy-cache:

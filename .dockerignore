@@ -1,0 +1,8 @@
+.git
+bin
+data
+devdata
+web/node_modules
+web/.next
+web/out
+*.wav

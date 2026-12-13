@@ -327,7 +327,11 @@ func TestUserSpokeFirst(t *testing.T) {
 	c.WaitAnswered(ctx)
 	c.setPhase(PhaseThinking)
 	speak(media) // user talks while Claude thinks
-	time.Sleep(100 * time.Millisecond)
+	// Audio is processed asynchronously; on a slow machine a fixed sleep is not enough.
+	deadline := time.Now().Add(5 * time.Second)
+	for len(c.utter) == 0 && !c.userBusy() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
 	turn, err := c.SpeakAndListen(ctx, "Das hier wird nicht gesagt.")
 	if err != nil || turn.Status != TurnUserSpokeFirst || turn.Spoken || turn.UserSaid != "hallo welt" {
 		t.Fatalf("%+v %v", turn, err)

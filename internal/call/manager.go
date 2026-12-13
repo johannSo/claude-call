@@ -39,6 +39,15 @@ type Pusher interface {
 	Send(ctx context.Context, d *store.Device, msg push.Message, ttl time.Duration, urgent bool) error
 }
 
+// DesktopState is what the hub knows about a desktop's event connection.
+type DesktopState struct{ Connected, Active, DND bool }
+
+// Desktops gives the manager access to connected desktops.
+type Desktops interface {
+	State(deviceID string) DesktopState
+	Send(deviceID string, v any) bool // false, wenn nicht verbunden oder der Versand scheitert
+}
+
 type Manager struct {
 	st       *store.Store
 	voice    Voice

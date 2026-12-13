@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -75,9 +76,17 @@ type fakePusher struct {
 	to   []string // device ID per entry in msgs
 	fail map[string]error
 	on   func(deviceID string, m push.Message)
+	// before runs at the start of Send; it can block to make a push slow.
+	before func(deviceID string, m push.Message)
 }
 
 func (p *fakePusher) Send(ctx context.Context, d *store.Device, m push.Message, ttl time.Duration, urgent bool) error {
+	p.mu.Lock()
+	before := p.before
+	p.mu.Unlock()
+	if before != nil {
+		before(d.ID, m)
+	}
 	p.mu.Lock()
 	if err := p.fail[d.ID]; err != nil {
 		p.mu.Unlock()
@@ -104,6 +113,18 @@ func (p *fakePusher) sent(deviceID, typ string) []push.Message {
 		}
 	}
 	return out
+}
+
+// last returns the last push that went to deviceID.
+func (p *fakePusher) last(deviceID string) (push.Message, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for i := len(p.msgs) - 1; i >= 0; i-- {
+		if p.to[i] == deviceID {
+			return p.msgs[i], true
+		}
+	}
+	return push.Message{}, false
 }
 
 type fakeDesktops struct {
@@ -643,11 +664,16 @@ func TestPushFailureToOneDeviceKeepsRinging(t *testing.T) {
 		h := newHarness(t, nil)
 		phone2 := h.addDevice("phone2", store.KindAndroid, true)
 		h.pusher.fail[h.dev.ID] = errors.New("boom")
-		h.pusher.fail[phone2.ID] = errors.New("boom")
+		h.pusher.fail[phone2.ID] = errors.New("bang")
 
 		ctx := context.Background()
-		if _, err := h.m.Start(ctx, StartOptions{Source: "mcp"}); err == nil {
+		_, err := h.m.Start(ctx, StartOptions{Source: "mcp"})
+		if err == nil {
 			t.Fatal("want error")
+		}
+		// The message reaches the user on one line (MCP).
+		if msg := err.Error(); strings.Contains(msg, "\n") || !strings.Contains(msg, "; ") {
+			t.Fatalf("error not joined with \"; \": %q", msg)
 		}
 		recs, _, err := h.m.st.ListCalls(ctx, 1, 0)
 		if err != nil || len(recs) != 1 || recs[0].EndReason != "push_failed" {
@@ -676,5 +702,212 @@ func TestAttachBySecondDeviceIsRefused(t *testing.T) {
 	}
 	if _, err := c.Attach(&fakeTransport{}, CodecPCM16, phone2.ID); !errors.Is(err, ErrAnsweredElsewhere) {
 		t.Fatalf("want ErrAnsweredElsewhere, got %v", err)
+	}
+}
+
+func TestBusyWinsOverNoDevice(t *testing.T) {
+	h := newHarness(t, nil)
+	desk := h.addDevice("desk", store.KindDesktop, false)
+	h.desk.set(desk.ID, DesktopState{Connected: true, Active: true})
+	h.ring(StartOptions{Device: desk.ID})
+
+	ctx := context.Background()
+	if _, err := h.m.Start(ctx, StartOptions{Device: "gibt-es-nicht", Source: "mcp"}); err != ErrBusy {
+		t.Fatalf("unknown device: want busy, got %v", err)
+	}
+	h.m.st.DeleteDevice(ctx, h.dev.ID)
+	h.desk.set(desk.ID, DesktopState{})
+	if _, err := h.m.Start(ctx, StartOptions{Source: "mcp"}); err != ErrBusy {
+		t.Fatalf("no ringable device: want busy, got %v", err)
+	}
+}
+
+func TestActiveForDeviceOnlyForTargetsAndAnswerer(t *testing.T) {
+	h := newHarness(t, nil)
+	phone2 := h.addDevice("phone2", store.KindAndroid, true)
+	idle := h.addDevice("desk-idle", store.KindDesktop, false)
+	h.desk.set(idle.ID, DesktopState{Connected: true})
+	c := h.ring(StartOptions{})
+
+	has := func(id string) bool {
+		got, ok := h.m.ActiveForDevice(id)
+		if ok && got != c {
+			t.Fatalf("ActiveForDevice(%s) returned another call", id)
+		}
+		return ok
+	}
+	if !has(h.dev.ID) || !has(phone2.ID) {
+		t.Fatal("ringing call not found for its targets")
+	}
+	if has(idle.ID) {
+		t.Fatal("ringing call found for a device that is not a target")
+	}
+	if err := c.AcceptBy(h.dev.ID); err != nil {
+		t.Fatal(err)
+	}
+	if !has(h.dev.ID) {
+		t.Fatal("answered call not found for the answering device")
+	}
+	if has(phone2.ID) {
+		t.Fatal("answered call found for the target that lost")
+	}
+	c.AdminHangup()
+	if has(h.dev.ID) {
+		t.Fatal("ended call still found")
+	}
+}
+
+func TestCancelResentAfterSlowRing(t *testing.T) {
+	h := newHarness(t, nil)
+	phone2 := h.addDevice("phone2", store.KindAndroid, true)
+	// Phone 1 answers as soon as it rings; the ring to phone 2 arrives only after its cancellation.
+	h.pusher.on = func(to string, m push.Message) {
+		if to != h.dev.ID || m.Type != "incoming_call" {
+			return
+		}
+		c, _ := h.m.Get(m.CallID)
+		if err := c.AcceptBy(h.dev.ID); err != nil {
+			t.Error(err)
+		}
+	}
+	h.pusher.before = func(to string, m push.Message) {
+		if to != phone2.ID || m.Type != "incoming_call" {
+			return
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for len(h.pusher.sent(phone2.ID, "cancel_call")) == 0 && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	c := h.ring(StartOptions{})
+	if c.AnsweredBy() != h.dev.ID {
+		t.Fatalf("answered by %q", c.AnsweredBy())
+	}
+	eventually(t, "a final cancel_call to phone2", func() bool {
+		m, ok := h.pusher.last(phone2.ID)
+		return ok && m.Type == "cancel_call"
+	})
+	for _, m := range h.pusher.sent(phone2.ID, "cancel_call") {
+		if m.Reason != "answered_elsewhere" {
+			t.Fatalf("cancel_call reason %q", m.Reason)
+		}
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := h.pusher.sent(h.dev.ID, "cancel_call"); len(got) != 0 {
+		t.Fatalf("answering phone got cancel_call: %+v", got)
+	}
+}
+
+// --- desktops joining, devices removed ---
+
+func TestDesktopBecomingActiveJoinsRinging(t *testing.T) {
+	h := newHarness(t, nil)
+	desk := h.addDevice("desk", store.KindDesktop, false)
+	h.desk.set(desk.ID, DesktopState{Connected: true})
+	c := h.ring(StartOptions{})
+	ctx := context.Background()
+
+	h.m.DesktopChanged(ctx, desk.ID) // still inactive, and a phone rings
+	if got := h.desk.sent(desk.ID, "call.ringing"); len(got) != 0 {
+		t.Fatalf("inactive desktop rang: %+v", got)
+	}
+
+	h.desk.set(desk.ID, DesktopState{Connected: true, Active: true})
+	h.m.DesktopChanged(ctx, desk.ID)
+	rings := h.desk.sent(desk.ID, "call.ringing")
+	if len(rings) != 1 || rings[0]["call_id"] != c.ID || rings[0]["reason"] != c.Reason || rings[0]["expires_at"] == nil {
+		t.Fatalf("call.ringing: %+v", rings)
+	}
+	if on := c.Snapshot().RingingOn; len(on) != 2 || on[0] != "desk" {
+		t.Fatalf("ringing_on %v", on)
+	}
+	h.m.DesktopChanged(ctx, desk.ID)
+	if on := c.Snapshot().RingingOn; len(on) != 2 {
+		t.Fatalf("ringing_on after second call %v", on)
+	}
+}
+
+func TestDesktopReconnectGetsRingingAgain(t *testing.T) {
+	h := newHarness(t, nil)
+	desk := h.addDevice("desk", store.KindDesktop, false)
+	h.desk.set(desk.ID, DesktopState{Connected: true, Active: true})
+	c := h.ring(StartOptions{})
+
+	h.desk.set(desk.ID, DesktopState{})                              // the connection drops …
+	h.desk.set(desk.ID, DesktopState{Connected: true, Active: true}) // … and comes back
+	h.m.DesktopChanged(context.Background(), desk.ID)
+
+	rings := h.desk.sent(desk.ID, "call.ringing")
+	if len(rings) != 2 || rings[0]["call_id"] != c.ID || rings[1]["call_id"] != c.ID {
+		t.Fatalf("call.ringing: %+v", rings)
+	}
+	if on := c.Snapshot().RingingOn; len(on) != 2 || on[0] != "desk" || on[1] != "phone" {
+		t.Fatalf("ringing_on %v", on)
+	}
+}
+
+func TestDesktopChangedWhileActiveDoesNothing(t *testing.T) {
+	h := newHarness(t, nil)
+	target := h.addDevice("desk-target", store.KindDesktop, false)
+	idle := h.addDevice("desk-idle", store.KindDesktop, false)
+	h.desk.set(target.ID, DesktopState{Connected: true, Active: true})
+	h.desk.set(idle.ID, DesktopState{Connected: true})
+	c := h.ring(StartOptions{})
+	if err := c.AcceptBy(h.dev.ID); err != nil {
+		t.Fatal(err)
+	}
+	h.waitCancelEvent(target.ID, "answered_elsewhere")
+
+	h.desk.set(idle.ID, DesktopState{Connected: true, Active: true})
+	ctx := context.Background()
+	h.m.DesktopChanged(ctx, target.ID)
+	h.m.DesktopChanged(ctx, idle.ID)
+	time.Sleep(50 * time.Millisecond)
+	if got := h.desk.sent(target.ID, "call.ringing"); len(got) != 1 {
+		t.Fatalf("target desktop: %+v", got)
+	}
+	h.desk.mu.Lock()
+	n := len(h.desk.msgs[idle.ID])
+	h.desk.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("idle desktop got %d messages", n)
+	}
+}
+
+func TestRemovingLastTargetEndsCall(t *testing.T) {
+	h := newHarness(t, nil)
+	phone2 := h.addDevice("phone2", store.KindAndroid, true)
+	c := h.ring(StartOptions{})
+
+	h.m.DeviceRemoved(phone2.ID)
+	if c.Status() != StatusRinging {
+		t.Fatalf("status %s after removing one of two targets", c.Status())
+	}
+	if on := c.Snapshot().RingingOn; len(on) != 1 || on[0] != "phone" {
+		t.Fatalf("ringing_on %v", on)
+	}
+	h.m.DeviceRemoved(h.dev.ID)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if r := c.WaitAnswered(ctx); r != "no_answer" {
+		t.Fatalf("want no_answer, got %s", r)
+	}
+}
+
+func TestRemovingAnsweringDeviceHangsUp(t *testing.T) {
+	h := newHarness(t, nil)
+	phone2 := h.addDevice("phone2", store.KindAndroid, true)
+	c := h.ring(StartOptions{})
+	if err := c.AcceptBy(h.dev.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	h.m.DeviceRemoved(phone2.ID) // lost the race: the call goes on
+	if c.Status() != StatusActive {
+		t.Fatalf("status %s after removing the other phone", c.Status())
+	}
+	h.m.DeviceRemoved(h.dev.ID)
+	if c.Status() != StatusEnded || c.EndReason() != "admin_hung_up" {
+		t.Fatalf("status %s, end reason %q", c.Status(), c.EndReason())
 	}
 }

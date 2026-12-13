@@ -88,6 +88,8 @@ type Call struct {
 	status       Status
 	targets      map[string]*store.Device // devices the call rings on, by ID
 	answeredBy   *store.Device
+	stopWhy      string // the cancellation the targets got when the call stopped ringing
+	stopOrigin   string // the device that stopped it ringing (got no cancellation), or ""
 	phase        Phase
 	endReason    string
 	answeredAt   *time.Time
@@ -143,7 +145,59 @@ func (c *Call) Involves(deviceID string) bool {
 
 func (c *Call) involves(deviceID string) bool {
 	_, ok := c.targets[deviceID]
-	return ok || (c.answeredBy != nil && c.answeredBy.ID == deviceID)
+	return ok || c.answeredByLocked(deviceID)
+}
+
+func (c *Call) answeredByLocked(deviceID string) bool {
+	return c.answeredBy != nil && c.answeredBy.ID == deviceID
+}
+
+// heldBy reports whether the call rings on deviceID or deviceID answered it. Unlike Involves,
+// a target that lost the race no longer holds the call.
+func (c *Call) heldBy(deviceID string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, target := c.targets[deviceID]
+	return (c.status == StatusRinging && target) || (c.status != StatusEnded && c.answeredByLocked(deviceID))
+}
+
+// ringsOnPhoneLocked reports whether a phone is among the targets. c.mu must be held.
+func (c *Call) ringsOnPhoneLocked() bool {
+	for _, d := range c.targets {
+		if d.Kind != store.KindDesktop {
+			return true
+		}
+	}
+	return false
+}
+
+// expiresAt is when the call stops ringing.
+func (c *Call) expiresAt() time.Time {
+	return c.CreatedAt.Add(time.Duration(c.cfg.RingTimeoutSec) * time.Second)
+}
+
+// ringingEvent is the event that makes a desktop ring.
+func (c *Call) ringingEvent() map[string]any {
+	return map[string]any{"t": "call.ringing", "call_id": c.ID, "reason": c.Reason,
+		"expires_at": c.expiresAt().Format(time.RFC3339)}
+}
+
+// resendCancel repeats the cancellation for devs if the call no longer rings: a ring still
+// on its way can arrive after the cancellation. The device that stopped the ringing is skipped.
+func (c *Call) resendCancel(devs []*store.Device) {
+	c.mu.Lock()
+	why, origin := c.stopWhy, c.stopOrigin
+	c.mu.Unlock()
+	if why == "" {
+		return
+	}
+	var to []*store.Device
+	for _, d := range devs {
+		if d.ID != origin {
+			to = append(to, d)
+		}
+	}
+	c.m.cancelOn(to, c.ID, why)
 }
 
 // AnsweredBy returns the ID of the device that answered, or "".
@@ -224,7 +278,7 @@ func (c *Call) AcceptBy(deviceID string) error {
 		c.mu.Unlock()
 		return ErrCallNotActive
 	case c.answeredBy != nil:
-		same := c.answeredBy.ID == deviceID
+		same := c.answeredByLocked(deviceID)
 		c.mu.Unlock()
 		if same {
 			return nil
@@ -234,6 +288,7 @@ func (c *Call) AcceptBy(deviceID string) error {
 	dev := c.targets[deviceID]
 	c.status = StatusActive
 	c.answeredBy = dev
+	c.stopWhy, c.stopOrigin = "answered_elsewhere", deviceID
 	n := time.Now().UTC()
 	c.answeredAt = &n
 	c.detachedAt = time.Now() // grace period for the audio connection starts now
@@ -311,6 +366,7 @@ func (c *Call) finish(reason, originDeviceID string, onlyRinging bool) bool {
 	var cancel []*store.Device
 	if c.status == StatusRinging {
 		cancel = c.othersLocked(originDeviceID)
+		c.stopWhy, c.stopOrigin = cancelWhy(reason), originDeviceID
 	}
 	c.status = StatusEnded
 	c.endReason = reason

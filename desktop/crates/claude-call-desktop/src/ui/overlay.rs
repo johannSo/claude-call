@@ -16,6 +16,8 @@ pub const HINT: &str = "Enter = annehmen · Esc = ablehnen";
 
 /// Zustand des Overlays.
 pub struct Incoming {
+    /// Der Anruf, für den das Overlay gerade steht.
+    pub call_id: String,
     pub reason: String,
     /// „Auf anderem Gerät angenommen“ statt der Knöpfe.
     pub note: Option<String>,
@@ -25,6 +27,7 @@ pub struct Incoming {
 impl Incoming {
     pub fn new(act: Act) -> Self {
         Incoming {
+            call_id: String::new(),
             reason: String::new(),
             note: None,
             act,
@@ -143,7 +146,9 @@ pub fn on_key(s: &mut Incoming, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     true
 }
 
-/// Die Overlay-Fläche: oben rechts, Rand 12, Ebene `Top`, Tasten exklusiv.
+/// Die Overlay-Fläche: oben rechts, Rand 12, Ebene `Top`. Tasten `OnDemand`: das Overlay
+/// nimmt die Tastatur beim Zeigen per `request_keys`, hält sie aber nicht fest. Wer woanders
+/// hinklickt, tippt dort weiter; Enter und Esc wirken nur, solange das Overlay den Fokus hat.
 pub fn spec() -> OverlaySpec<Incoming> {
     OverlaySpec::new(ID, SIZE, view)
         .edge(ScreenEdge::Top)
@@ -152,7 +157,7 @@ pub fn spec() -> OverlaySpec<Incoming> {
         .inset(12.0)
         .interactive(true)
         .options(OverlayOptions {
-            keys: KeyPolicy::Exclusive,
+            keys: KeyPolicy::OnDemand,
             ..OverlayOptions::default()
         })
         .wayland_layer(WaylandLayer::Top)

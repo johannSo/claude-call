@@ -60,6 +60,8 @@ pub enum Command {
     Hangup,
     ToggleMute,
     Show,
+    /// Die Oberfläche hat das Overlay für diesen Anruf gezeigt; ab jetzt läuft die Enter-Sperre.
+    OverlayShown(String),
     TestCall,
     /// Die letzten Anrufe laden (Antwort: [`Reply::History`]).
     LoadHistory,
@@ -119,8 +121,9 @@ pub enum Reply {
 /// Die Oberfläche. Die Methoden laufen in der Controller-Schleife und dürfen nicht blockieren.
 pub trait UiSink: Send {
     fn snapshot(&self, s: &Snapshot);
-    /// Overlay zeigen; `reason` und `note` gehören zu diesem Anruf (nicht zum vorigen).
-    fn show_overlay(&self, reason: &str, note: Option<&str>);
+    /// Overlay für `call_id` zeigen; `reason` und `note` gehören zu diesem Anruf (nicht zum
+    /// vorigen). Ist es auf dem Schirm, meldet die Oberfläche [`Command::OverlayShown`].
+    fn show_overlay(&self, call_id: &str, reason: &str, note: Option<&str>);
     fn hide_overlay(&self);
     fn open_call_window(&self);
     fn notify_missed(&self, call_id: &str, reason: &str);
@@ -807,6 +810,7 @@ impl Controller {
                 }
             }
             Command::Show => self.ui.show(),
+            Command::OverlayShown(call_id) => self.input(Input::OverlayShown { call_id }),
             Command::TestCall => {
                 let fut = self.net.as_ref().map(|n| n.test_call());
                 self.answer(async move {
@@ -1132,8 +1136,12 @@ impl Controller {
         tracing::debug!("Effekt: {e:?}");
         match e {
             Effect::ShowOverlay => match self.machine.snapshot().call {
-                CallView::Ringing { reason, note, .. } => self.ui.show_overlay(&reason, note),
-                _ => self.ui.show_overlay("", None),
+                CallView::Ringing {
+                    call_id,
+                    reason,
+                    note,
+                } => self.ui.show_overlay(&call_id, &reason, note),
+                _ => self.ui.show_overlay("", "", None),
             },
             Effect::HideOverlay => self.ui.hide_overlay(),
             Effect::OpenCallWindow => self.ui.open_call_window(),
@@ -1497,7 +1505,7 @@ impl UiSink for HeadlessUi {
             _ => {}
         }
     }
-    fn show_overlay(&self, reason: &str, _note: Option<&str>) {
+    fn show_overlay(&self, _call_id: &str, reason: &str, _note: Option<&str>) {
         tracing::info!("Claude ruft an ({reason}) – annehmen mit `claude-call accept`");
     }
     fn hide_overlay(&self) {
@@ -1796,7 +1804,7 @@ mod tests {
         fn snapshot(&self, s: &Snapshot) {
             *self.last.lock().unwrap() = Some(s.clone());
         }
-        fn show_overlay(&self, reason: &str, note: Option<&str>) {
+        fn show_overlay(&self, _call_id: &str, reason: &str, note: Option<&str>) {
             let mut log = self.log.lock().unwrap();
             log.push("show_overlay".into());
             log.push(format!("overlay:{reason}:{note:?}"));
@@ -2110,6 +2118,30 @@ mod tests {
         assert!(r.audios.try_recv().is_err());
         assert_eq!(r.call_dev.input_opens(), 0);
         assert!(!r.logged("open_call_window"));
+    }
+
+    /// Enter aus dem Overlay zählt erst 500 ms, nachdem die Oberfläche das Overlay gezeigt hat.
+    #[tokio::test(start_paused = true)]
+    async fn controller_enter_guard_counts_from_overlay_shown() {
+        let mut r = rig(Ok(()));
+        let conn = r.connected().await;
+        conn.out.send(ringing("c1")).await.unwrap();
+        r.status("Klingelt: Build fertig").await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        r.ctl().send(Command::Accept { via_key: true });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(r.calls.lock().unwrap().accept.is_empty(), "vor dem Zeigen");
+        r.ctl().send(Command::OverlayShown("c1".into()));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        r.ctl().send(Command::Accept { via_key: true });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            r.calls.lock().unwrap().accept.is_empty(),
+            "innerhalb der Sperre"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        r.ctl().send(Command::Accept { via_key: true });
+        until("angenommen", || r.calls.lock().unwrap().accept == ["c1"]).await;
     }
 
     #[tokio::test(start_paused = true)]

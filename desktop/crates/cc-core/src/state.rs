@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use crate::backoff::Backoff;
 use crate::protocol::{AudioServerMsg, CancelWhy, Phase, ServerEvent, StopReason};
 
-/// So lange nach dem Erscheinen des Overlays wird ein Enter ignoriert.
+/// So lange nach dem Erscheinen des Overlays (`Input::OverlayShown`) wird ein Enter ignoriert.
 pub const ENTER_GUARD: Duration = Duration::from_millis(500);
 /// So lange bleibt der Hinweis „Auf anderem Gerät angenommen“ stehen.
 pub const NOTE_HOLD: Duration = Duration::from_secs(2);
@@ -45,6 +45,11 @@ pub enum Input {
     Presence {
         active: bool,
         dnd: bool,
+    },
+    /// Die Oberfläche hat das Overlay für `call_id` tatsächlich gezeigt (erstes Bild auf dem
+    /// Schirm). Erst ab hier läuft die Enter-Sperre.
+    OverlayShown {
+        call_id: String,
     },
     UserAccept {
         via_key: bool,
@@ -168,7 +173,8 @@ enum Call {
         call_id: String,
         reason: String,
         expires_at: DateTime<Utc>,
-        shown: Instant,
+        /// Seit wann das Overlay auf dem Schirm ist (`Input::OverlayShown`); vorher zählt Enter nicht.
+        shown: Option<Instant>,
         /// Gesetzt, sobald der Anruf woanders angenommen wurde; das Overlay bleibt bis `hide_at`.
         note: Option<(&'static str, Instant)>,
     },
@@ -177,7 +183,7 @@ enum Call {
         call_id: String,
         reason: String,
         expires_at: DateTime<Utc>,
-        shown: Instant,
+        shown: Option<Instant>,
     },
     Talking {
         phase: Phase,
@@ -480,6 +486,17 @@ impl Machine {
                 self.conn = Conn::Forgotten;
                 fx.push(Effect::Disconnect);
             }
+            Input::OverlayShown { call_id } => {
+                if let Call::Ringing {
+                    call_id: cur,
+                    shown: shown @ None,
+                    ..
+                } = &mut self.call
+                    && *cur == call_id
+                {
+                    *shown = Some(now);
+                }
+            }
             Input::Tick { now_utc } => self.tick(now, now_utc, &mut fx),
             Input::Event { ev, now_utc } => self.event(ev, now, now_utc, &mut fx),
             Input::UserAccept { via_key } => {
@@ -490,7 +507,8 @@ impl Machine {
                     shown,
                     note: None,
                 } = &self.call
-                    && !(via_key && now.saturating_duration_since(*shown) < ENTER_GUARD)
+                    && !(via_key
+                        && shown.is_none_or(|t| now.saturating_duration_since(t) < ENTER_GUARD))
                 {
                     fx.push(Effect::SendAccept(call_id.clone()));
                     fx.push(Effect::StopRingtone);
@@ -620,7 +638,7 @@ impl Machine {
                         call_id,
                         reason,
                         expires_at,
-                        shown: now,
+                        shown: None,
                         note: None,
                     };
                     fx.push(Effect::ShowOverlay);
@@ -977,16 +995,39 @@ mod tests {
     fn enter_guard_blocks_early_enter() {
         let mut h = H::new();
         h.ringing(ID, 0);
-        assert_eq!(
-            h.m.handle(Input::UserAccept { via_key: true }, h.at(499)),
-            vec![]
+        let enter = Input::UserAccept { via_key: true };
+        // Solange die Oberfläche das Overlay nicht gezeigt hat, zählt Enter nicht.
+        assert_eq!(h.m.handle(enter.clone(), h.at(800)), vec![]);
+        // Eine Meldung für einen anderen Anruf startet die Sperre nicht.
+        h.m.handle(
+            Input::OverlayShown {
+                call_id: "other".into(),
+            },
+            h.at(900),
         );
+        assert_eq!(h.m.handle(enter.clone(), h.at(950)), vec![]);
+        // Die 500 ms zählen ab dem Zeigen, nicht ab dem Klingel-Event.
+        h.m.handle(Input::OverlayShown { call_id: ID.into() }, h.at(1000));
+        assert_eq!(h.m.handle(enter.clone(), h.at(1499)), vec![]);
         assert!(matches!(h.m.snapshot().call, CallView::Ringing { .. }));
         assert_eq!(
-            h.m.handle(Input::UserAccept { via_key: true }, h.at(500)),
+            h.m.handle(enter, h.at(1500)),
             vec![Effect::SendAccept(ID.into()), Effect::StopRingtone]
         );
         assert_eq!(h.m.snapshot().call, CallView::Connecting);
+    }
+
+    #[test]
+    fn overlay_shown_again_does_not_restart_guard() {
+        let mut h = H::new();
+        h.ringing(ID, 0);
+        h.m.handle(Input::OverlayShown { call_id: ID.into() }, h.at(100));
+        // Ein zweites Bild (etwa nach einem neuen Grund) verlängert die Sperre nicht.
+        h.m.handle(Input::OverlayShown { call_id: ID.into() }, h.at(500));
+        assert_eq!(
+            h.m.handle(Input::UserAccept { via_key: true }, h.at(600)),
+            vec![Effect::SendAccept(ID.into()), Effect::StopRingtone]
+        );
     }
 
     #[test]

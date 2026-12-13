@@ -593,6 +593,10 @@ impl UiSink for RuneUi {
         self.app
             .update(move |m, _| m.apply_snapshot(&snap, Instant::now()));
         if let CallView::Ringing { reason, note, .. } = &s.call {
+            // „Auf anderem Gerät angenommen“: nichts mehr anzunehmen, die Tastatur geht zurück.
+            if note.is_some() {
+                self.overlay.release_keys();
+            }
             let (reason, note) = (reason.clone(), note.map(str::to_string));
             self.overlay.update(move |o, _| {
                 o.reason = reason;
@@ -611,16 +615,28 @@ impl UiSink for RuneUi {
         }
     }
 
-    fn show_overlay(&self, reason: &str, note: Option<&str>) {
+    fn show_overlay(&self, call_id: &str, reason: &str, note: Option<&str>) {
         // Erst den Inhalt dieses Anrufs, dann zeigen: sonst blitzt der vorige Grund auf.
-        let (reason, note) = (reason.to_string(), note.map(str::to_string));
+        let (id, reason, note) = (
+            call_id.to_string(),
+            reason.to_string(),
+            note.map(str::to_string),
+        );
         self.overlay.update(move |o, _| {
+            o.call_id = id;
             o.reason = reason;
             o.note = note;
         });
         self.overlay.show();
         // Das Overlay nimmt den Fokus nicht von selbst (FINDINGS.md).
         self.overlay.request_keys();
+        // Die Enter-Sperre beginnt erst, wenn das Bild wirklich auf dem Schirm ist.
+        let id = call_id.to_string();
+        self.overlay.after_presented(move |o, outcome, _| {
+            if outcome.is_presented() {
+                (o.act)(Command::OverlayShown(id));
+            }
+        });
     }
 
     fn hide_overlay(&self) {
@@ -670,6 +686,19 @@ pub fn open_page(app: &AppHandle<Main>, page: Page, token: Option<String>) {
     }
 }
 
+/// Das Tray beim Start: grau („getrennt“), mit Menü. Bewusst ohne `icon_name`: hat das
+/// Symbolthema den Namen (Breeze hat `call-start`), zeichnen SNI-Hosts wie KDE das Thema-Icon
+/// und ignorieren die Pixmaps; die fünf Zustands-Icons wären dann nie zu sehen.
+pub fn tray_spec() -> TraySpec {
+    TraySpec::new(
+        APP_ID,
+        "Claude Call",
+        tray::icon(tray::TrayKind::Disconnected),
+    )
+    .tooltip("Claude Call")
+    .menu(tray::menu("Startet …"))
+}
+
 /// Tray mit Menü. Ein Klick öffnet das Anruffenster, wenn ein Gespräch läuft, sonst den Verlauf.
 pub fn start_tray(
     app: &AppHandle<Main>,
@@ -677,15 +706,7 @@ pub fn start_tray(
     quit: impl Fn() + Send + Sync + 'static,
 ) -> Option<Tray> {
     let h = app.clone();
-    let spec = TraySpec::new(
-        APP_ID,
-        "Claude Call",
-        tray::icon(tray::TrayKind::Disconnected),
-    )
-    .tooltip("Claude Call")
-    .icon_name("call-start")
-    .menu(tray::menu("Startet …"));
-    let result = Tray::new(spec, move |ev| match ev {
+    let result = Tray::new(tray_spec(), move |ev| match ev {
         TrayEvent::Activate { token } => {
             // Ob ein Gespräch läuft, weiß der Fensterzustand: dort entscheiden.
             h.update(|m, _| {

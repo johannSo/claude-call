@@ -58,6 +58,7 @@ fn overlay_runtime(note: Option<&str>) -> (Runtime<Incoming>, Arc<Mutex<Vec<Comm
         ..AppSpec::new("Overlay", overlay::SIZE, || unreachable!(), overlay::view)
     };
     let app = App::new_with(spec, move || Incoming {
+        call_id: "c1".into(),
         reason: "Build ist fertig, soll ich deployen?".into(),
         note,
         act,
@@ -481,4 +482,12 @@ fn tabs_switch_pages_and_load_history() {
     assert_eq!(log.lock().unwrap().as_slice(), [Command::LoadHistory]);
     rt.click("tab-settings");
     assert_eq!(rt.state.page, Page::Settings);
+}
+
+/// Ohne `icon_name`: sonst zeichnet ein SNI-Host mit passendem Symbolthema (KDE Breeze hat
+/// `call-start`) immer dasselbe Thema-Icon statt der fünf Zustands-Pixmaps.
+#[test]
+fn tray_uses_state_pixmaps_without_icon_name() {
+    let spec = format!("{:?}", super::tray_spec());
+    assert!(spec.contains("icon_name: \"\""), "{spec}");
 }

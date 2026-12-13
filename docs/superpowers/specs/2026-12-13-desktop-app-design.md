@@ -97,7 +97,7 @@ Gelesen: `internal/call`, `internal/api`, `internal/store`, `internal/push`, `in
 - **Anmeldung** nur über `Authorization: Bearer <token>`.
 - **Handshake:** Das erste Paket vom Client ist `{"t":"hello","protocol":1,"client_version":"…"}`. Bei unbekannter Version schließt der Server mit Code `4001`. Ohne `hello` nach 10 s schließt er mit `1008` wie beim Audio-Socket.
 - **Lebenszeichen:** WebSocket-Ping alle 20 s. Kommt 10 s kein Pong, gilt das Gerät als offline, und der Server schließt die Verbindung. Der Client verbindet sich mit exponentiellem Backoff (1 s bis 60 s, Jitter) neu. Bei `401` verbindet er sich nicht mehr.
-- **Aktivität:** Der Client schickt `{"t":"presence","active":true|false}` bei jeder Änderung und direkt nach `hello`. Der Server merkt sich pro Gerät im Speicher, ob es verbunden und ob es aktiv ist.
+- **Aktivität:** Der Client schickt `{"t":"presence","active":true|false,"dnd":true|false}` bei jeder Änderung und direkt nach `hello`. `dnd` steht für „Nicht stören“ und ist getrennt von `active`, damit es auch die Ausnahme ohne Handy überstimmt. Der Server merkt sich pro Gerät im Speicher, ob es verbunden und ob es aktiv ist.
 - **Events an den Client:**
   - `{"t":"call.ringing","call_id","reason","expires_at"}`
   - `{"t":"call.cancelled","call_id","why":"answered_elsewhere|declined|caller_hung_up|timeout"}`
@@ -109,7 +109,7 @@ Gelesen: `internal/call`, `internal/api`, `internal/store`, `internal/push`, `in
 - **Ziele eines Anrufs:**
   - Ist im MCP-Aufruf `device` gesetzt oder ist es ein Testanruf, klingelt nur dieses Gerät, wie bisher.
   - Sonst alle Android-Geräte mit gültigem Push-Endpunkt und alle Desktops, die verbunden *und* aktiv sind.
-  - Ist kein Android-Gerät gekoppelt, klingelt ein verbundener Desktop auch, wenn er nicht aktiv ist.
+  - Ist kein Android-Gerät erreichbar (gekoppelt und mit gültigem Push-Endpunkt), klingelt ein verbundener Desktop auch, wenn er nicht aktiv ist. Ein Desktop mit `dnd` klingelt nie.
 - Wird ein Desktop aktiv oder verbindet er sich aktiv, während es klingelt, kommt er zu den Zielen dazu und bekommt `call.ringing`.
 - Wird ein klingelnder Desktop inaktiv, klingelt er weiter. Das Overlay ist dann schon zu sehen.
 - Gibt es kein erreichbares Ziel, endet der Anruf sofort mit `no_device` (Claude bekommt `unavailable`, wie heute bei `ErrNoDevice`).
@@ -161,7 +161,7 @@ Gelesen: `internal/call`, `internal/api`, `internal/store`, `internal/push`, `in
 - `webrtc-audio-processing` wird dynamisch gegen das Arch-Paket gelinkt.
 - Jitter-Buffer mit 40 bis 80 ms und Opus-PLC für verlorene Pakete. Der Server schickt schon 120 ms im Voraus.
 - Bricht ein Stream ab, etwa weil sich ein Bluetooth-Headset verbindet, öffnet die App ihn mit dem neuen Standardgerät wieder. Das Gespräch läuft weiter.
-- Klingelton über das Standard-Ausgabegerät mit eigener Lautstärke. Ist in der Shell „Nicht stören“ an, meldet der Desktop `presence active=false` und klingelt nicht.
+- Klingelton über das Standard-Ausgabegerät mit eigener Lautstärke. Ist in der Shell „Nicht stören“ an, meldet der Desktop `presence dnd=true` und klingelt nicht.
 
 ### Aktivität erkennen
 

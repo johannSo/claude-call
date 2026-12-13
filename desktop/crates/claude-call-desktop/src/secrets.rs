@@ -39,6 +39,17 @@ impl FileStore {
 
 impl TokenStore for FileStore {
     fn get(&self) -> Result<Option<String>, StoreError> {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = std::fs::metadata(&self.path)
+            && meta.mode() & 0o077 != 0
+        {
+            tracing::warn!(
+                "Token-Datei {} war zu offen, setze Rechte auf 0600",
+                self.path.display()
+            );
+            std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600))
+                .map_err(io_err)?;
+        }
         match std::fs::read_to_string(&self.path) {
             Ok(s) => {
                 let t = s.trim();
@@ -54,18 +65,12 @@ impl TokenStore for FileStore {
         std::fs::create_dir_all(dir).map_err(io_err)?;
         // Erst in eine 0600-Datei schreiben, dann ersetzen: das Token liegt nie offen auf der Platte.
         let tmp = self.path.with_extension("tmp");
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(io_err)?;
-        f.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(io_err)?;
-        f.write_all(t.as_bytes()).map_err(io_err)?;
-        f.sync_all().map_err(io_err)?;
-        std::fs::rename(&tmp, &self.path).map_err(io_err)
+        let _ = std::fs::remove_file(&tmp); // Rest eines abgebrochenen Schreibvorgangs
+        let result = self.write_tmp_and_rename(&tmp, t);
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
     }
 
     fn clear(&self) -> Result<(), StoreError> {
@@ -74,6 +79,23 @@ impl TokenStore for FileStore {
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
             Err(e) => Err(io_err(e)),
         }
+    }
+}
+
+impl FileStore {
+    fn write_tmp_and_rename(&self, tmp: &Path, t: &str) -> Result<(), StoreError> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(tmp)
+            .map_err(io_err)?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(io_err)?;
+        f.write_all(t.as_bytes()).map_err(io_err)?;
+        f.sync_all().map_err(io_err)?;
+        std::fs::rename(tmp, &self.path).map_err(io_err)
     }
 }
 
@@ -120,6 +142,7 @@ impl SecretServiceStore {
     }
 }
 
+/// Alle Methoden blockieren (D-Bus-Rundreise): aus Async-Code nur über `spawn_blocking` aufrufen.
 impl TokenStore for SecretServiceStore {
     fn get(&self) -> Result<Option<String>, StoreError> {
         let attrs = self.attributes();
@@ -263,6 +286,28 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn file_store_get_tightens_loose_mode_and_set_clears_stale_tmp() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileStore::new(dir.path());
+        std::fs::write(dir.path().join("token"), "abc\n").unwrap();
+        std::fs::set_permissions(
+            dir.path().join("token"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert_eq!(store.get(), Ok(Some("abc".into())));
+        let mode = std::fs::metadata(dir.path().join("token"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        std::fs::write(dir.path().join("token.tmp"), "alt").unwrap();
+        store.set("neu").unwrap();
+        assert!(!dir.path().join("token.tmp").exists());
+        assert_eq!(store.get(), Ok(Some("neu".into())));
     }
 
     #[test]

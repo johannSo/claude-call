@@ -97,21 +97,39 @@ mod tests {
             .unwrap();
         let (tx, mut rx) = mpsc::channel(4);
         let task = tokio::spawn(async move { watch_sleep_on(&client, &tx).await });
-        // Abonnement abwarten, dann senden.
-        tokio::time::sleep(Duration::from_millis(300)).await;
         let iface = server
             .object_server()
             .interface::<_, FakeLogin>("/org/freedesktop/login1")
             .await
             .unwrap();
-        FakeLogin::prepare_for_sleep(iface.signal_emitter(), true)
-            .await
-            .unwrap();
+        // Bereitschaft: wiederholt senden, bis das erste Signal ankommt (höchstens 5 s).
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            FakeLogin::prepare_for_sleep(iface.signal_emitter(), true)
+                .await
+                .unwrap();
+            if let Ok(Some(v)) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await {
+                assert!(v);
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "Signal kam nicht an"
+            );
+        }
+        // Weitere `true` aus den Wiederholungen verwerfen, dann `false` prüfen.
         FakeLogin::prepare_for_sleep(iface.signal_emitter(), false)
             .await
             .unwrap();
-        assert_eq!(recv(&mut rx).await, Some(true));
-        assert_eq!(recv(&mut rx).await, Some(false));
+        loop {
+            match recv(&mut rx).await {
+                Some(true) => continue,
+                other => {
+                    assert_eq!(other, Some(false));
+                    break;
+                }
+            }
+        }
         task.abort();
     }
 }

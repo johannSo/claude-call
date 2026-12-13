@@ -43,7 +43,10 @@ macro_rules! test_bus_or_skip {
         match $crate::testutil::TestBus::start() {
             Some(bus) => bus,
             None => {
-                eprintln!("SKIPPED (dbus-daemon nicht im PATH): {}", module_path!());
+                eprintln!("SKIPPED: dbus-daemon not found ({})", module_path!());
+                if std::env::var("CLAUDE_CALL_REQUIRE_DBUS").as_deref() == Ok("1") {
+                    panic!("CLAUDE_CALL_REQUIRE_DBUS=1, aber dbus-daemon fehlt");
+                }
                 return;
             }
         }

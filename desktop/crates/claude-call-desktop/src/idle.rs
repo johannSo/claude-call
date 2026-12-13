@@ -167,7 +167,10 @@ pub fn spawn(timeout_ms: u32, cb: impl Fn(bool) + Send + 'static) -> IdleHandle 
                         }
                     }
                 }
-                if queue.blocking_dispatch(&mut st).is_err() {
+                if let Err(e) = queue.blocking_dispatch(&mut st) {
+                    // Fail-open: ohne Verbindung gilt der Nutzer als aktiv, Präsenz hängt nie auf "idle".
+                    tracing::warn!("Wayland-Verbindung für Leerlauf getrennt: {e}");
+                    (st.on_change)(true);
                     return;
                 }
             }

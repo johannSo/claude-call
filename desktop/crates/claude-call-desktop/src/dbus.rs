@@ -6,6 +6,7 @@ use zbus::Connection;
 
 pub const BUS_NAME: &str = "dev.claudecall.Desktop";
 pub const OBJECT_PATH: &str = "/dev/claudecall/Desktop";
+const FORWARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 pub const INTERFACE: &str = "dev.claudecall.Desktop1";
 
 /// Wird vom Controller (Task 7) umgesetzt. Die Methoden dürfen nicht blockieren.
@@ -82,7 +83,10 @@ where
         Ok(conn) => Ok(Claim::Primary(conn)),
         Err(zbus::Error::NameTaken) => {
             let conn = bus()?.build().await?;
-            Ok(Claim::Forwarded(forward(&conn, cmd).await?))
+            let reply = tokio::time::timeout(FORWARD_TIMEOUT, forward(&conn, cmd))
+                .await
+                .map_err(|_| zbus::Error::Failure("Laufende Instanz antwortet nicht".into()))??;
+            Ok(Claim::Forwarded(reply))
         }
         Err(e) => Err(e),
     }
@@ -178,5 +182,41 @@ mod tests {
         };
         assert_eq!(first.0.lock().unwrap().last().copied(), Some("show"));
         assert!(second.0.lock().unwrap().is_empty());
+    }
+
+    struct HangingSink;
+    impl ControlSink for HangingSink {
+        fn accept(&self) {}
+        fn decline(&self) {}
+        fn hangup(&self) {}
+        fn toggle_mute(&self) {}
+        fn status(&self) -> String {
+            std::thread::sleep(std::time::Duration::from_secs(7));
+            String::new()
+        }
+        fn show(&self) {}
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn forward_to_unresponsive_instance_times_out() {
+        let bus = crate::test_bus_or_skip!();
+        let addr = bus.address.clone();
+        let factory = move || Builder::address(addr.as_str());
+        let Ok(Claim::Primary(_conn)) =
+            claim_or_forward_on(&factory, None, Arc::new(HangingSink)).await
+        else {
+            panic!()
+        };
+        let err =
+            match claim_or_forward_on(&factory, Some(CliCommand::Status), Arc::new(HangingSink))
+                .await
+            {
+                Err(e) => e,
+                Ok(_) => panic!("Zeitüberschreitung erwartet"),
+            };
+        assert!(
+            err.to_string().contains("Laufende Instanz antwortet nicht"),
+            "{err}"
+        );
     }
 }

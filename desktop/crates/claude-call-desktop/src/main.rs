@@ -55,6 +55,10 @@ async fn main() -> std::process::ExitCode {
             let _ = tokio::signal::ctrl_c().await;
             std::process::ExitCode::SUCCESS
         }
+        Err(zbus::Error::Failure(msg)) => {
+            eprintln!("{msg}");
+            std::process::ExitCode::FAILURE
+        }
         Err(e) => {
             eprintln!("D-Bus-Fehler: {e}");
             std::process::ExitCode::FAILURE

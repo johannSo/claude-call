@@ -11,6 +11,8 @@ use crate::protocol::{AudioServerMsg, CancelWhy, Phase, ServerEvent, StopReason}
 pub const ENTER_GUARD: Duration = Duration::from_millis(500);
 /// So lange bleibt der Hinweis „Auf anderem Gerät angenommen“ stehen.
 pub const NOTE_HOLD: Duration = Duration::from_secs(2);
+/// So lange muss eine Verbindung stehen, bevor der Backoff wieder bei 1 s beginnt.
+pub const STABLE: Duration = Duration::from_secs(30);
 pub const NOTE_ELSEWHERE: &str = "Auf anderem Gerät angenommen";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -23,12 +25,21 @@ pub enum AcceptOutcome {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Input {
-    Connected,
+    /// `generation` ist die aus dem passenden `Effect::Connect`; Meldungen alter Verbindungen
+    /// werden ignoriert.
+    Connected {
+        generation: u64,
+    },
     Disconnected {
+        generation: u64,
         stop: Option<StopReason>,
     },
     Unauthorized,
-    Event(ServerEvent),
+    /// `now_utc` dient dem Vergleich mit `expires_at` des Servers.
+    Event {
+        ev: ServerEvent,
+        now_utc: DateTime<Utc>,
+    },
     Presence {
         active: bool,
         dnd: bool,
@@ -61,11 +72,22 @@ pub enum Effect {
     StartAudio(String),
     StopAudio,
     SendHangup,
+    /// Auflegen per REST für einen Anruf, dessen Annahme nach der Absage noch durchkam.
+    SendHangupRest(String),
     SendMute(bool),
-    SendPresence { active: bool, dnd: bool },
-    NotifyMissed { call_id: String, reason: String },
+    SendPresence {
+        active: bool,
+        dnd: bool,
+    },
+    NotifyMissed {
+        call_id: String,
+        reason: String,
+    },
     OpenCallWindow,
-    Connect,
+    /// Neue Verbindung; `generation` kommt mit `Connected` und `Disconnected` zurück.
+    Connect {
+        generation: u64,
+    },
     Disconnect,
 }
 
@@ -74,8 +96,12 @@ pub enum ConnState {
     Unpaired,
     Connecting,
     Connected,
-    Backoff { retry_in: Duration },
+    Backoff {
+        retry_in: Duration,
+    },
     Unauthorized,
+    /// Der Server hat das Protokoll des Clients abgelehnt (4001).
+    Outdated,
     Removed,
     Replaced,
 }
@@ -156,6 +182,7 @@ enum Conn {
     Connected,
     Backoff { until: Instant },
     Unauthorized,
+    Outdated,
     Removed,
     Replaced,
 }
@@ -166,6 +193,11 @@ pub struct Machine {
     unpaired: bool,
     sleeping: bool,
     backoff: Backoff,
+    /// Seit wann die Verbindung steht; nach `STABLE` wird der Backoff zurückgesetzt.
+    connected_at: Option<Instant>,
+    generation: u64,
+    /// Anruf, dessen Annahme unterwegs war, als er abgesagt wurde.
+    abandoned_accept: Option<String>,
     rng: u64,
     presence: PresenceState,
     call: Call,
@@ -195,6 +227,9 @@ impl Machine {
             unpaired: false,
             sleeping: false,
             backoff: Backoff::new(),
+            connected_at: None,
+            generation: 0,
+            abandoned_accept: None,
             rng: seed | 1,
             presence: PresenceState {
                 active: true,
@@ -211,6 +246,11 @@ impl Machine {
             unpaired: true,
             ..Self::new()
         }
+    }
+
+    /// Nummer der aktuellen Verbindung (die erste, vom Controller beim Start geöffnete, ist 0).
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Zufallszahl in 0..1 (xorshift64) für die Streuung des Backoffs.
@@ -235,6 +275,7 @@ impl Machine {
                     retry_in: now.map_or(Duration::ZERO, |n| until.saturating_duration_since(n)),
                 },
                 Conn::Unauthorized => ConnState::Unauthorized,
+                Conn::Outdated => ConnState::Outdated,
                 Conn::Removed => ConnState::Removed,
                 Conn::Replaced => ConnState::Replaced,
             }
@@ -276,21 +317,28 @@ impl Machine {
         self.last_now = Some(now);
         let mut fx = Vec::new();
         match input {
-            Input::Connected => {
+            Input::Connected { generation } => {
+                if generation != self.generation {
+                    return fx;
+                }
                 self.unpaired = false;
                 self.conn = Conn::Connected;
-                self.backoff.reset();
+                self.connected_at = Some(now);
                 fx.push(Effect::SendPresence {
                     active: self.presence.active,
                     dnd: self.presence.dnd,
                 });
             }
-            Input::Disconnected { stop } => {
+            Input::Disconnected { generation, stop } => {
+                if generation != self.generation {
+                    return fx;
+                }
+                self.connected_at = None;
                 self.drop_ringing(&mut fx);
                 self.conn = match stop {
                     Some(StopReason::Removed) => Conn::Removed,
                     Some(StopReason::Replaced) => Conn::Replaced,
-                    Some(StopReason::BadProtocol) => Conn::Unauthorized,
+                    Some(StopReason::BadProtocol) => Conn::Outdated,
                     None => {
                         let r = self.jitter();
                         let wait = self.backoff.next(r);
@@ -319,16 +367,21 @@ impl Machine {
                 self.sleeping = false;
                 if !matches!(
                     self.conn,
-                    Conn::Unauthorized | Conn::Removed | Conn::Replaced
+                    Conn::Unauthorized | Conn::Outdated | Conn::Removed | Conn::Replaced
                 ) {
                     self.unpaired = false;
                     self.backoff.reset();
+                    self.connected_at = None;
+                    self.drop_ringing(&mut fx);
                     self.conn = Conn::Connecting;
-                    fx.push(Effect::Connect);
+                    self.generation += 1;
+                    fx.push(Effect::Connect {
+                        generation: self.generation,
+                    });
                 }
             }
             Input::Tick { now_utc } => self.tick(now, now_utc, &mut fx),
-            Input::Event(ev) => self.event(ev, now, &mut fx),
+            Input::Event { ev, now_utc } => self.event(ev, now, now_utc, &mut fx),
             Input::UserAccept { via_key } => {
                 if let Call::Ringing {
                     call_id,
@@ -409,7 +462,16 @@ impl Machine {
             && !self.sleeping
         {
             self.conn = Conn::Connecting;
-            fx.push(Effect::Connect);
+            self.generation += 1;
+            fx.push(Effect::Connect {
+                generation: self.generation,
+            });
+        }
+        if let (Conn::Connected, Some(at)) = (&self.conn, self.connected_at)
+            && now.saturating_duration_since(at) >= STABLE
+        {
+            self.backoff.reset();
+            self.connected_at = None;
         }
         match &self.call {
             Call::Ringing {
@@ -438,14 +500,20 @@ impl Machine {
         }
     }
 
-    fn event(&mut self, ev: ServerEvent, now: Instant, fx: &mut Vec<Effect>) {
+    fn event(
+        &mut self,
+        ev: ServerEvent,
+        now: Instant,
+        now_utc: DateTime<Utc>,
+        fx: &mut Vec<Effect>,
+    ) {
         match ev {
             ServerEvent::Ringing {
                 call_id,
                 reason,
                 expires_at,
             } => {
-                if matches!(self.call, Call::Idle | Call::Ended { .. }) {
+                if expires_at > now_utc && matches!(self.call, Call::Idle | Call::Ended { .. }) {
                     self.call = Call::Ringing {
                         call_id,
                         reason,
@@ -484,6 +552,9 @@ impl Machine {
                 Call::Accepting { call_id: cur, .. } if *cur == call_id => match why {
                     CancelWhy::AnsweredElsewhere => self.show_note(now),
                     _ => {
+                        // Die Annahme ist schon unterwegs: kommt sie doch noch durch,
+                        // muss der Anruf per REST beendet werden.
+                        self.abandoned_accept = Some(call_id);
                         fx.push(Effect::HideOverlay);
                         self.call = Call::Idle;
                     }
@@ -528,6 +599,11 @@ impl Machine {
 
     fn accept_result(&mut self, outcome: AcceptOutcome, now: Instant, fx: &mut Vec<Effect>) {
         let Call::Accepting { call_id, .. } = &self.call else {
+            if let Some(id) = self.abandoned_accept.take()
+                && outcome == AcceptOutcome::Ok
+            {
+                fx.push(Effect::SendHangupRest(id));
+            }
             return;
         };
         match outcome {
@@ -627,7 +703,12 @@ mod tests {
         fn new() -> Self {
             let mut m = Machine::with_seed(7);
             let t0 = Instant::now();
-            m.handle(Input::Connected, t0);
+            m.handle(
+                Input::Connected {
+                    generation: m.generation(),
+                },
+                t0,
+            );
             Self {
                 m,
                 t0,
@@ -643,14 +724,26 @@ mod tests {
                 reason: "Build fertig".into(),
                 expires_at: self.utc0 + chrono::Duration::seconds(30),
             };
-            self.m.handle(Input::Event(ev), self.at(ms))
+            self.m.handle(
+                Input::Event {
+                    ev,
+                    now_utc: self.utc0,
+                },
+                self.at(ms),
+            )
         }
         fn cancel(&mut self, id: &str, why: CancelWhy, ms: u64) -> Vec<Effect> {
             let ev = ServerEvent::Cancelled {
                 call_id: id.into(),
                 why,
             };
-            self.m.handle(Input::Event(ev), self.at(ms))
+            self.m.handle(
+                Input::Event {
+                    ev,
+                    now_utc: self.utc0,
+                },
+                self.at(ms),
+            )
         }
         fn tick(&mut self, ms: u64, utc_secs: i64) -> Vec<Effect> {
             let now_utc = self.utc0 + chrono::Duration::seconds(utc_secs);
@@ -941,7 +1034,13 @@ mod tests {
     fn reconnect_drops_ringing() {
         let mut h = H::new();
         h.ringing(ID, 0);
-        let e = h.m.handle(Input::Disconnected { stop: None }, h.at(100));
+        let e = h.m.handle(
+            Input::Disconnected {
+                generation: h.m.generation(),
+                stop: None,
+            },
+            h.at(100),
+        );
         assert_eq!(e, vec![Effect::HideOverlay, Effect::StopRingtone]);
         assert_eq!(h.m.snapshot().call, CallView::Idle);
         assert!(matches!(h.m.snapshot().conn, ConnState::Backoff { .. }));
@@ -950,13 +1049,19 @@ mod tests {
     #[test]
     fn backoff_then_connect_on_tick() {
         let mut h = H::new();
-        h.m.handle(Input::Disconnected { stop: None }, h.at(0));
+        h.m.handle(
+            Input::Disconnected {
+                generation: h.m.generation(),
+                stop: None,
+            },
+            h.at(0),
+        );
         let ConnState::Backoff { retry_in } = h.m.snapshot().conn else {
             panic!()
         };
         assert!(retry_in >= Duration::from_millis(800) && retry_in <= Duration::from_millis(1200));
         assert_eq!(h.tick(700, 0), vec![]);
-        assert_eq!(h.tick(1300, 0), vec![Effect::Connect]);
+        assert_eq!(h.tick(1300, 0), vec![Effect::Connect { generation: 1 }]);
         assert_eq!(h.m.snapshot().conn, ConnState::Connecting);
         assert_eq!(h.tick(1400, 0), vec![]);
     }
@@ -966,12 +1071,17 @@ mod tests {
         for (stop, want) in [
             (StopReason::Removed, ConnState::Removed),
             (StopReason::Replaced, ConnState::Replaced),
-            (StopReason::BadProtocol, ConnState::Unauthorized),
+            (StopReason::BadProtocol, ConnState::Outdated),
         ] {
             let mut h = H::new();
-            let e =
-                h.m.handle(Input::Disconnected { stop: Some(stop) }, h.at(0));
-            assert!(!e.contains(&Effect::Connect));
+            let e = h.m.handle(
+                Input::Disconnected {
+                    generation: h.m.generation(),
+                    stop: Some(stop),
+                },
+                h.at(0),
+            );
+            assert!(!e.iter().any(|x| matches!(x, Effect::Connect { .. })));
             assert_eq!(h.m.snapshot().conn, want);
             assert_eq!(h.tick(120_000, 0), vec![]);
         }
@@ -993,7 +1103,12 @@ mod tests {
             t,
         );
         assert_eq!(
-            m.handle(Input::Connected, t),
+            m.handle(
+                Input::Connected {
+                    generation: m.generation()
+                },
+                t
+            ),
             vec![Effect::SendPresence {
                 active: false,
                 dnd: true
@@ -1023,7 +1138,13 @@ mod tests {
             ),
             vec![]
         );
-        m.handle(Input::Disconnected { stop: None }, t);
+        m.handle(
+            Input::Disconnected {
+                generation: m.generation(),
+                stop: None,
+            },
+            t,
+        );
         assert_eq!(
             m.handle(
                 Input::Presence {
@@ -1037,31 +1158,175 @@ mod tests {
     }
 
     #[test]
-    fn connected_resets_backoff() {
+    fn backoff_resets_only_after_stable() {
+        let retry = |h: &H| match h.m.snapshot().conn {
+            ConnState::Backoff { retry_in } => retry_in,
+            other => panic!("{other:?}"),
+        };
         let mut h = H::new();
         for _ in 0..3 {
-            h.m.handle(Input::Disconnected { stop: None }, h.at(0));
+            h.m.handle(
+                Input::Disconnected {
+                    generation: h.m.generation(),
+                    stop: None,
+                },
+                h.at(0),
+            );
         }
-        h.m.handle(Input::Connected, h.at(0));
-        h.m.handle(Input::Disconnected { stop: None }, h.at(0));
-        let ConnState::Backoff { retry_in } = h.m.snapshot().conn else {
-            panic!()
+        // Verbindung steht, bricht aber sofort wieder ab: der Backoff läuft weiter.
+        h.m.handle(
+            Input::Connected {
+                generation: h.m.generation(),
+            },
+            h.at(0),
+        );
+        h.tick(10_000, 0);
+        h.m.handle(
+            Input::Disconnected {
+                generation: h.m.generation(),
+                stop: None,
+            },
+            h.at(10_000),
+        );
+        assert!(retry(&h) >= Duration::from_millis(6400), "{:?}", retry(&h));
+        // Nach 30 s stabiler Verbindung beginnt er wieder bei 1 s.
+        h.m.handle(
+            Input::Connected {
+                generation: h.m.generation(),
+            },
+            h.at(20_000),
+        );
+        h.tick(49_000, 0);
+        h.tick(50_000, 0);
+        h.m.handle(
+            Input::Disconnected {
+                generation: h.m.generation(),
+                stop: None,
+            },
+            h.at(50_100),
+        );
+        assert!(retry(&h) <= Duration::from_millis(1200), "{:?}", retry(&h));
+    }
+
+    #[test]
+    fn stale_disconnect_after_wake_ignored() {
+        let mut h = H::new();
+        let old = h.m.generation();
+        h.m.handle(Input::Sleep, h.at(10));
+        let e = h.m.handle(Input::Wake, h.at(20));
+        let Some(Effect::Connect { generation }) = e.first().cloned() else {
+            panic!("{e:?}")
         };
-        assert!(retry_in <= Duration::from_millis(1200));
+        assert_ne!(generation, old);
+        // Der alte Socket meldet sich verspätet.
+        let e = h.m.handle(
+            Input::Disconnected {
+                generation: old,
+                stop: None,
+            },
+            h.at(30),
+        );
+        assert_eq!(e, vec![]);
+        assert_eq!(h.m.snapshot().conn, ConnState::Connecting);
+        assert_eq!(h.tick(60_000, 0), vec![]);
+        assert_eq!(
+            h.m.handle(Input::Connected { generation: old }, h.at(40)),
+            vec![]
+        );
+        assert_eq!(h.m.snapshot().conn, ConnState::Connecting);
+        h.m.handle(Input::Connected { generation }, h.at(50));
+        assert_eq!(h.m.snapshot().conn, ConnState::Connected);
+    }
+
+    #[test]
+    fn expired_ringing_ignored() {
+        let mut h = H::new();
+        for secs in [30, 31] {
+            let ev = ServerEvent::Ringing {
+                call_id: ID.into(),
+                reason: "x".into(),
+                expires_at: h.utc0 + chrono::Duration::seconds(secs),
+            };
+            let now_utc = h.utc0 + chrono::Duration::seconds(30);
+            let e = h.m.handle(Input::Event { ev, now_utc }, h.at(0));
+            if secs == 30 {
+                assert_eq!(e, vec![]);
+                assert_eq!(h.m.snapshot().call, CallView::Idle);
+            } else {
+                assert_eq!(e, vec![Effect::ShowOverlay, Effect::StartRingtone]);
+            }
+        }
+    }
+
+    #[test]
+    fn late_accept_ok_after_cancel_hangs_up() {
+        for why in [
+            CancelWhy::Declined,
+            CancelWhy::CallerHungUp,
+            CancelWhy::Timeout,
+        ] {
+            let mut h = H::new();
+            h.ringing(ID, 0);
+            h.m.handle(Input::UserAccept { via_key: false }, h.at(10));
+            let e = h.cancel(ID, why, 15);
+            assert!(e.contains(&Effect::HideOverlay));
+            assert!(!e.iter().any(|x| matches!(x, Effect::NotifyMissed { .. })));
+            let e = h.m.handle(Input::AcceptResult(AcceptOutcome::Ok), h.at(20));
+            assert_eq!(e, vec![Effect::SendHangupRest(ID.into())]);
+            assert_eq!(h.m.snapshot().call, CallView::Idle);
+        }
+    }
+
+    #[test]
+    fn late_accept_failure_after_cancel_is_quiet() {
+        let mut h = H::new();
+        h.ringing(ID, 0);
+        h.m.handle(Input::UserAccept { via_key: false }, h.at(10));
+        h.cancel(ID, CancelWhy::Declined, 15);
+        let e =
+            h.m.handle(Input::AcceptResult(AcceptOutcome::Gone), h.at(20));
+        assert_eq!(e, vec![]);
     }
 
     #[test]
     fn wake_reconnects_immediately() {
         let mut h = H::new();
-        h.m.handle(Input::Disconnected { stop: None }, h.at(0));
-        h.m.handle(Input::Disconnected { stop: None }, h.at(0));
+        h.m.handle(
+            Input::Disconnected {
+                generation: h.m.generation(),
+                stop: None,
+            },
+            h.at(0),
+        );
+        h.m.handle(
+            Input::Disconnected {
+                generation: h.m.generation(),
+                stop: None,
+            },
+            h.at(0),
+        );
         assert_eq!(h.m.handle(Input::Sleep, h.at(10)), vec![Effect::Disconnect]);
-        h.m.handle(Input::Disconnected { stop: None }, h.at(11));
+        h.m.handle(
+            Input::Disconnected {
+                generation: h.m.generation(),
+                stop: None,
+            },
+            h.at(11),
+        );
         assert_eq!(h.tick(60_000, 0), vec![], "no reconnect while asleep");
-        assert_eq!(h.m.handle(Input::Wake, h.at(61_000)), vec![Effect::Connect]);
+        assert_eq!(
+            h.m.handle(Input::Wake, h.at(61_000)),
+            vec![Effect::Connect { generation: 1 }]
+        );
         assert_eq!(h.m.snapshot().conn, ConnState::Connecting);
         // Der Backoff beginnt nach dem Aufwachen wieder bei 1 s.
-        h.m.handle(Input::Disconnected { stop: None }, h.at(61_100));
+        h.m.handle(
+            Input::Disconnected {
+                generation: h.m.generation(),
+                stop: None,
+            },
+            h.at(61_100),
+        );
         let ConnState::Backoff { retry_in } = h.m.snapshot().conn else {
             panic!()
         };
@@ -1073,6 +1338,7 @@ mod tests {
         let mut h = H::new();
         h.m.handle(
             Input::Disconnected {
+                generation: h.m.generation(),
                 stop: Some(StopReason::Removed),
             },
             h.at(0),

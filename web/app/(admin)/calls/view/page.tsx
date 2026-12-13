@@ -58,7 +58,7 @@ function CallView() {
       <dl className="form-grid" style={{ margin: "0 0 32px" }}>
         {[
           ["Anrufer", c.source === "test" ? "Echo-Bot (Test)" : c.client_name || "Claude"],
-          ["Handy", c.device_name || "entfernt"],
+          ["Angenommen auf", c.answered_by_name || "–"],
           ["Beginn", dateTime(c.created_at)],
           ["Dauer", c.answered_at ? duration(c.answered_at, c.ended_at) : "nicht angenommen"],
           ["Ende", c.status === "ended" ? endReasonText[c.end_reason ?? ""] ?? c.end_reason : "läuft noch"],

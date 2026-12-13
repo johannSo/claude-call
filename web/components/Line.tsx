@@ -27,7 +27,7 @@ export default function Line({
   const headline = !call
     ? "Leitung frei"
     : call.status === "ringing"
-      ? `Klingelt bei ${call.device_name}`
+      ? `Klingelt bei ${call.ringing_on.join(", ")}`
       : phaseText[call.phase] ?? "Verbunden";
 
   return (
@@ -40,6 +40,7 @@ export default function Line({
             <p className="line-meta">
               <b>{call.reason}</b>
               <span>von {call.source === "test" ? "Echo-Bot (Test)" : call.client_name || "Claude"}</span>
+              {call.status === "active" && call.answered_by_name && <span>auf {call.answered_by_name}</span>}
               {call.answered_at && <span className="num">{duration(call.answered_at, null)}</span>}
               {call.status === "active" && !call.connected && <span>Audio getrennt, wartet auf Neuverbindung</span>}
             </p>

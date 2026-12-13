@@ -10,7 +10,7 @@ import { BrandMark, ToastProvider } from "./ui";
 const items = [
   { href: "/", label: "Übersicht" },
   { href: "/calls/", label: "Anrufe" },
-  { href: "/devices/", label: "Handys" },
+  { href: "/devices/", label: "Geräte" },
   { href: "/connect/", label: "Claude verbinden" },
   { href: "/settings/", label: "Stimme & Gespräch" },
   { href: "/models/", label: "Sprachmodelle" },

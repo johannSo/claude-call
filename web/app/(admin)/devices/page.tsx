@@ -22,6 +22,11 @@ function pushState(d: Device): { cls: string; text: string } {
   }
 }
 
+function desktopState(d: Device): { cls: string; text: string } {
+  if (!d.connected) return { cls: "warn", text: "getrennt" };
+  return d.active ? { cls: "ok", text: "verbunden, aktiv" } : { cls: "warn", text: "verbunden, inaktiv" };
+}
+
 function PairingPanel({ onDone }: { onDone: () => void }) {
   const [p, setP] = useState<Pairing>();
   const [err, setErr] = useState<string>();
@@ -102,7 +107,7 @@ export default function DevicesPage() {
 
   return (
     <>
-      <PageHead title="Handys" intro="Das Handy, das klingelt, wenn Claude anruft. Die Push-Nachricht geht über UnifiedPush.">
+      <PageHead title="Geräte" intro="Die Geräte, die klingeln, wenn Claude anruft. Handys bekommen eine Push-Nachricht, Desktops klingeln, wenn du gerade daran arbeitest.">
         {!pairing && (
           <button className="primary" onClick={() => setPairing(true)}>
             Handy koppeln
@@ -128,19 +133,20 @@ export default function DevicesPage() {
         ) : data!.length === 0 ? (
           !pairing && (
             <div className="empty">
-              <strong>Noch kein Handy gekoppelt.</strong>
+              <strong>Noch kein Gerät gekoppelt.</strong>
               Installiere die Claude-Call-App und koppele sie mit einem QR-Code.
             </div>
           )
         ) : (
           <div className="rows">
             {data!.map((d) => {
-              const ps = pushState(d);
+              const ps = d.kind === "desktop" ? desktopState(d) : pushState(d);
               return (
                 <div className="row" key={d.id}>
                   <div>
                     <div className="title" style={{ display: "flex", gap: 10, alignItems: "center" }}>
                       {d.name}
+                      <span className="pill">{d.kind === "desktop" ? "Desktop" : "Handy"}</span>
                       {d.in_call && <span className="pill ok">im Gespräch</span>}
                     </div>
                     <div className="sub status-text" style={{ marginTop: 4 }}>
@@ -158,7 +164,7 @@ export default function DevicesPage() {
                     </button>
                     <button
                       disabled={!d.push_endpoint || d.in_call}
-                      onClick={() => act(() => api(`/devices/${d.id}/test-call`, { method: "POST" }), "Handy klingelt")}
+                      onClick={() => act(() => api(`/devices/${d.id}/test-call`, { method: "POST" }), "Gerät klingelt")}
                     >
                       Testanruf
                     </button>

@@ -59,14 +59,14 @@ export default function Overview() {
     },
     {
       done: s.devices_with_push > 0,
-      title: "Handy gekoppelt",
+      title: "Gerät gekoppelt",
       sub:
         s.devices_with_push > 0
           ? `${s.devices_with_push} Handy${s.devices_with_push > 1 ? "s" : ""} mit UnifiedPush.`
           : s.devices > 0
             ? "Gekoppelt, aber noch ohne UnifiedPush-Verteiler."
             : "Scanne den QR-Code mit der Claude-Call-App.",
-      link: { href: "/devices/", label: "Handys" },
+      link: { href: "/devices/", label: "Geräte" },
     },
     {
       done: (grants.data?.length ?? 0) > 0,
@@ -139,7 +139,7 @@ export default function Overview() {
         {recent.data && recent.data.calls.length === 0 ? (
           <div className="empty">
             <strong>Noch keine Anrufe.</strong>
-            Starte unter Handys einen Testanruf, um Mikrofon und Stimme zu prüfen.
+            Starte unter Geräte einen Testanruf, um Mikrofon und Stimme zu prüfen.
           </div>
         ) : (
           <div className="rows">

@@ -36,7 +36,7 @@ export default function CallsPage() {
                 <div>
                   <div className="title">{c.reason}</div>
                   <div className="sub">
-                    {dateTime(c.created_at)}, {c.source === "test" ? "Testanruf" : c.client_name || "Claude"}, {c.device_name}
+                    {dateTime(c.created_at)}, {c.source === "test" ? "Testanruf" : c.client_name || "Claude"}, Angenommen auf {c.answered_by_name || "–"}
                   </div>
                 </div>
                 <div style={{ textAlign: "right" }}>

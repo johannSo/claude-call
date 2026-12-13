@@ -13,7 +13,7 @@ Die Android-App liegt unter [`android/`](android/) (Kotlin, Jetpack Compose, ab 
 
 1. Einen UnifiedPush-Verteiler installieren, z. B. [ntfy aus F-Droid](https://f-droid.org/packages/io.heckel.ntfy/), und ihn einmal öffnen.
 2. Claude Call installieren: die APK aus den [Releases](https://github.com/johannSo/claude-call/releases) laden und öffnen.
-3. In der Weboberfläche unter „Handys" einen Kopplungscode erzeugen und den QR-Code scannen, oder Adresse und Code von Hand eingeben. Im Heimnetz reicht die IP, auch mit `http://`.
+3. In der Weboberfläche unter „Geräte" einen Kopplungscode erzeugen und den QR-Code scannen, oder Adresse und Code von Hand eingeben. Im Heimnetz reicht die IP, auch mit `http://`.
 4. Die Checkliste in der App abarbeiten: Benachrichtigungen, Mikrofon, Anrufe im Vollbild, Akku-Optimierung für Claude Call und für den Verteiler aus. Erst dann klingelt das Handy zuverlässig, auch gesperrt und im Standby.
 5. „Testanruf anfordern": Der Echo-Bot ruft an und wiederholt, was du sagst.
 
@@ -99,7 +99,7 @@ Ein Tag `vX.Y.Z` startet den Release-Workflow: Er baut das Image `ghcr.io/johann
 git tag v0.2.0 && git push origin v0.2.0
 ```
 
-Simuliertes Handy: unter „Handys" einen Kopplungscode erzeugen, dann
+Simuliertes Handy: unter „Geräte" einen Kopplungscode erzeugen, dann
 
 ```bash
 go run ./cmd/fakephone -server http://localhost:8080 -code <code> -models data/models \

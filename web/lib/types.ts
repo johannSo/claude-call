@@ -2,8 +2,9 @@ export type Phase = "" | "speaking" | "listening" | "thinking";
 
 export interface LiveCall {
   id: string;
-  device_id: string;
-  device_name: string;
+  ringing_on: string[];
+  answered_by?: string;
+  answered_by_name?: string;
   reason: string;
   source: "mcp" | "test";
   client_name?: string;
@@ -19,6 +20,8 @@ export interface CallRecord {
   id: string;
   device_id: string;
   device_name: string;
+  answered_by?: string;
+  answered_by_name?: string;
   source: "mcp" | "test";
   client_name?: string;
   reason: string;
@@ -40,6 +43,9 @@ export interface TranscriptLine {
 export interface Device {
   id: string;
   name: string;
+  kind: "android" | "desktop";
+  connected?: boolean;
+  active?: boolean;
   created_at: string;
   last_seen_at: string | null;
   push_endpoint?: string;

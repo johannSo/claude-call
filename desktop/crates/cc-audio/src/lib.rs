@@ -2,13 +2,19 @@
 
 pub mod apm;
 pub mod codec;
+pub mod device;
 pub mod jitter;
+pub mod pipeline;
 pub mod resample;
+pub mod ringtone;
 
 pub use apm::Apm;
 pub use codec::{Decoder, Encoder, FRAME, RATE};
+pub use device::{AudioBackend, CpalBackend, FakeBackend, StreamInfo};
 pub use jitter::{JitterBuffer, Popped};
+pub use pipeline::CallPipeline;
 pub use resample::Resampler;
+pub use ringtone::Ringtone;
 
 use std::fmt;
 
@@ -21,6 +27,8 @@ pub enum AudioError {
     Resample(String),
     /// WebRTC-APM ließ sich nicht anlegen oder einstellen.
     Apm(String),
+    /// Ein Audiogerät ließ sich nicht öffnen.
+    Device(String),
 }
 
 impl fmt::Display for AudioError {
@@ -29,6 +37,7 @@ impl fmt::Display for AudioError {
             AudioError::Codec(m) => write!(f, "Opus: {m}"),
             AudioError::Resample(m) => write!(f, "Resampling: {m}"),
             AudioError::Apm(m) => write!(f, "Audioverarbeitung: {m}"),
+            AudioError::Device(m) => write!(f, "Audiogerät: {m}"),
         }
     }
 }

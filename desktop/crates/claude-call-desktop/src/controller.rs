@@ -496,6 +496,8 @@ pub struct Inlets {
     pub control: Arc<ControlHandle>,
     /// `true` = Nutzer aktiv (nicht im Leerlauf).
     pub active: watch::Sender<bool>,
+    /// `true` = Bildschirm gesperrt; zählt als inaktiv.
+    pub locked: watch::Sender<bool>,
     /// „Nicht stören“.
     pub dnd: watch::Sender<bool>,
     /// Einschlafen und Aufwachen.
@@ -521,6 +523,7 @@ impl From<bool> for SleepMsg {
 pub struct Ports {
     cmd: mpsc::UnboundedReceiver<Command>,
     active: watch::Receiver<bool>,
+    locked: watch::Receiver<bool>,
     dnd: watch::Receiver<bool>,
     sleep: mpsc::Receiver<SleepMsg>,
     status: watch::Sender<String>,
@@ -530,6 +533,7 @@ pub fn channels() -> (Inlets, Ports) {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (status_tx, status_rx) = watch::channel(String::from("Startet …"));
     let (active_tx, active_rx) = watch::channel(true);
+    let (locked_tx, locked_rx) = watch::channel(false);
     let (dnd_tx, dnd_rx) = watch::channel(false);
     let (sleep_tx, sleep_rx) = mpsc::channel(8);
     (
@@ -539,12 +543,14 @@ pub fn channels() -> (Inlets, Ports) {
                 status: status_rx,
             }),
             active: active_tx,
+            locked: locked_tx,
             dnd: dnd_tx,
             sleep: sleep_tx,
         },
         Ports {
             cmd: cmd_rx,
             active: active_rx,
+            locked: locked_rx,
             dnd: dnd_rx,
             sleep: sleep_rx,
             status: status_tx,
@@ -762,14 +768,23 @@ impl Controller {
         let Ports {
             mut cmd,
             mut active,
+            mut locked,
             mut dnd,
             mut sleep,
             status,
         } = self.ports.take().expect("run nur einmal");
         let mut internal = self.internal_rx.take().expect("run nur einmal");
-        let (mut active_open, mut dnd_open, mut sleep_open) = (true, true, true);
+        let (mut active_open, mut locked_open, mut dnd_open, mut sleep_open) =
+            (true, true, true, true);
+        // Aktiv heißt: nicht im Leerlauf und Bildschirm nicht gesperrt.
+        let is_active = |a: &mut watch::Receiver<bool>, l: &mut watch::Receiver<bool>| {
+            *a.borrow_and_update() && !*l.borrow_and_update()
+        };
 
-        let presence = (*active.borrow_and_update(), *dnd.borrow_and_update());
+        let presence = (
+            is_active(&mut active, &mut locked),
+            *dnd.borrow_and_update(),
+        );
         self.presence(presence);
         if let Some(g) = self.want_gen {
             self.connect(g);
@@ -789,13 +804,19 @@ impl Controller {
                     if r.is_err() {
                         active_open = false;
                     }
-                    self.presence((*active.borrow_and_update(), *dnd.borrow()));
+                    self.presence((is_active(&mut active, &mut locked), *dnd.borrow()));
+                }
+                r = locked.changed(), if locked_open => {
+                    if r.is_err() {
+                        locked_open = false;
+                    }
+                    self.presence((is_active(&mut active, &mut locked), *dnd.borrow()));
                 }
                 r = dnd.changed(), if dnd_open => {
                     if r.is_err() {
                         dnd_open = false;
                     }
-                    self.presence((*active.borrow(), *dnd.borrow_and_update()));
+                    self.presence((is_active(&mut active, &mut locked), *dnd.borrow_and_update()));
                 }
                 s = sleep.recv(), if sleep_open => match s {
                     Some(SleepMsg { start: true, done }) => {
@@ -2439,6 +2460,27 @@ mod tests {
         until("Nicht stören", || last() == Some((false, true))).await;
         r.inlets.active.send(true).unwrap();
         until("wieder aktiv", || last() == Some((true, true))).await;
+    }
+
+    /// Gesperrter Bildschirm zählt als inaktiv, auch wenn der Leerlauf noch nicht erreicht ist.
+    #[tokio::test]
+    async fn controller_locked_screen_counts_as_inactive() {
+        let mut r = rig(Ok(()));
+        r.connected().await;
+        let calls = Arc::clone(&r.calls);
+        let last = move || calls.lock().unwrap().presence.last().copied();
+        until("aktiv", || last() == Some((true, false))).await;
+        r.inlets.locked.send(true).unwrap();
+        until("gesperrt = inaktiv", || last() == Some((false, false))).await;
+        r.inlets.dnd.send(true).unwrap();
+        until("gesperrt, Nicht stören", || last() == Some((false, true))).await;
+        r.inlets.locked.send(false).unwrap();
+        until("entsperrt = wieder aktiv", || last() == Some((true, true))).await;
+        // Entsperrt, aber im Leerlauf: inaktiv.
+        r.inlets.active.send(false).unwrap();
+        r.inlets.locked.send(true).unwrap();
+        r.inlets.locked.send(false).unwrap();
+        until("Leerlauf", || last() == Some((false, true))).await;
     }
 
     #[tokio::test]

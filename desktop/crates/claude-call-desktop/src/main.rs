@@ -8,6 +8,7 @@ mod dnd;
 #[cfg(test)]
 mod e2e;
 mod idle;
+mod lock;
 mod secrets;
 mod sleep;
 #[cfg(test)]
@@ -199,7 +200,7 @@ async fn run_controller(parts: Parts, ui: Box<dyn UiSink>) {
         .as_deref()
         .and_then(|s| controller::normalize_server_url(s).ok());
 
-    // Systemintegration: Leerlauf, „Nicht stören“, Ruhezustand.
+    // Systemintegration: Leerlauf, gesperrter Bildschirm, „Nicht stören“, Ruhezustand.
     let active = inlets.active;
     let timeout_ms = idle_ms(config.idle_timeout_secs);
     let idle = tokio::task::spawn_blocking(move || {
@@ -211,6 +212,7 @@ async fn run_controller(parts: Parts, ui: Box<dyn UiSink>) {
     .await
     .ok()
     .map(Arc::new);
+    tokio::spawn(lock::watch_lock(inlets.locked));
     tokio::spawn(dnd::watch_dnd(inlets.dnd));
     tokio::spawn(sleep::watch_sleep(inlets.sleep));
 

@@ -9,7 +9,7 @@ use super::Main;
 use super::theme::{
     Palette, Tone, button, button_disabled, card, dot, font, palette, section_title,
 };
-use crate::controller::{Account, Command, UserSettings};
+use crate::controller::{Account, Command, EMPTY_DEVICE_NAME, UserSettings};
 
 /// Kopplung, wie die Einstellungen sie zeigen.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,6 +56,18 @@ pub struct SettingsForm {
     pub pair_notice: Option<Notice>,
     /// Rückmeldung zum Speichern.
     pub notice: Option<Notice>,
+    /// Zuletzt gespeicherter Stand; „Speichern“ schickt nur, was davon abweicht.
+    pub saved: Saved,
+    /// Gesendet, aber noch nicht bestätigt.
+    pub saving: Option<Saved>,
+}
+
+/// Werte des Formulars, wie sie zuletzt gespeichert wurden.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Saved {
+    pub device_name: String,
+    pub idle_minutes: u32,
+    pub volume_pct: u32,
 }
 
 pub const IDLE_MIN: u32 = 1;
@@ -63,26 +75,75 @@ pub const IDLE_MAX: u32 = 60;
 
 impl SettingsForm {
     pub fn from_config(c: &Config) -> SettingsForm {
+        let saved = Saved {
+            device_name: c.device_name.clone(),
+            idle_minutes: ((c.idle_timeout_secs + 30) / 60).clamp(IDLE_MIN as u64, IDLE_MAX as u64)
+                as u32,
+            volume_pct: ((c.ringtone_volume.clamp(0.0, 1.0) * 10.0).round() as u32) * 10,
+        };
         SettingsForm {
             pair: PairState::Unpaired,
             server: TextEdit::new(c.server_url.clone().unwrap_or_default()),
             code: TextEdit::new(""),
-            device_name: TextEdit::new(c.device_name.clone()),
-            idle_minutes: ((c.idle_timeout_secs + 30) / 60).clamp(IDLE_MIN as u64, IDLE_MAX as u64)
-                as u32,
-            volume_pct: ((c.ringtone_volume.clamp(0.0, 1.0) * 10.0).round() as u32) * 10,
+            device_name: TextEdit::new(saved.device_name.clone()),
+            idle_minutes: saved.idle_minutes,
+            volume_pct: saved.volume_pct,
             pairing: false,
             pair_notice: None,
             notice: None,
+            saved,
+            saving: None,
         }
     }
 
-    /// Was „Speichern“ an den Controller gibt.
-    pub fn user_settings(&self) -> UserSettings {
-        UserSettings {
-            idle_timeout_secs: u64::from(self.idle_minutes) * 60,
-            ringtone_volume: self.volume_pct as f32 / 100.0,
+    fn current(&self) -> Saved {
+        Saved {
             device_name: self.device_name.text.trim().to_string(),
+            idle_minutes: self.idle_minutes,
+            volume_pct: self.volume_pct,
+        }
+    }
+
+    /// Was „Speichern“ an den Controller gibt: nur Geändertes. `Err` bei leerem Gerätenamen.
+    pub fn user_settings(&self) -> Result<UserSettings, String> {
+        let now = self.current();
+        if now.device_name.is_empty() {
+            return Err(EMPTY_DEVICE_NAME.into());
+        }
+        let old = &self.saved;
+        Ok(UserSettings {
+            idle_timeout_secs: (now.idle_minutes != old.idle_minutes)
+                .then(|| u64::from(now.idle_minutes) * 60),
+            ringtone_volume: (now.volume_pct != old.volume_pct)
+                .then(|| now.volume_pct as f32 / 100.0),
+            device_name: (now.device_name != old.device_name).then_some(now.device_name),
+        })
+    }
+
+    /// „Speichern“: schickt die Änderungen oder zeigt, warum nicht.
+    pub fn save(s: &mut Main) {
+        let notice = |ok: bool, text: &str| Notice {
+            ok,
+            text: text.into(),
+        };
+        match s.settings.user_settings() {
+            Err(e) => s.settings.notice = Some(notice(false, &e)),
+            Ok(u) if u == UserSettings::default() => {
+                s.settings.notice = Some(notice(true, "Keine Änderungen"));
+            }
+            Ok(u) => {
+                s.settings.notice = None;
+                s.settings.saving = Some(s.settings.current());
+                s.send(Command::SaveSettings(u));
+            }
+        }
+    }
+
+    /// Antwort auf „Speichern“.
+    pub fn saved(&mut self, ok: bool) {
+        let saving = self.saving.take();
+        if ok && let Some(v) = saving {
+            self.saved = v;
         }
     }
 }
@@ -229,7 +290,7 @@ fn pair_card(f: &SettingsForm, p: &Palette) -> El {
             )
             .child(
                 text(format!(
-                    "Das Token für {server} liegt im Schlüsselbund. Claude Call versucht es alle 30 s erneut; entsperre den Schlüsselbund oder kopple neu."
+                    "Das Token für {server} liegt im Schlüsselbund. Claude Call versucht es alle 30 s erneut. Entsperre den Schlüsselbund oder entkopple und kopple danach neu."
                 ))
                 .key("pair-help")
                 .font(font::BODY)
@@ -372,9 +433,7 @@ fn general_card(f: &SettingsForm, p: &Palette) -> El {
             "save-actions",
             &f.notice,
             button(p, "save", "Speichern", Tone::Primary, |s: &mut Main, _| {
-                let u = s.settings.user_settings();
-                s.settings.notice = None;
-                s.send(Command::SaveSettings(u))
+                SettingsForm::save(s)
             }),
         ))
 }

@@ -104,7 +104,7 @@ fn io_err(e: std::io::Error) -> StoreError {
 }
 
 /// Text für den Tray, wenn der Speicher Probleme macht; `None`, wenn alles in Ordnung ist.
-#[allow(dead_code)] // Einstellungen der Oberfläche (Task 8)
+#[cfg(test)]
 pub fn store_status_text(store: &dyn TokenStore) -> Option<String> {
     store.get().err().map(|e| store_error_text(&e))
 }

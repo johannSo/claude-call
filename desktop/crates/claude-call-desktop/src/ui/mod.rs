@@ -157,6 +157,7 @@ impl Main {
                 });
             }
             Reply::SettingsSaved(r) => {
+                self.settings.saved(r.is_ok());
                 self.settings.notice = Some(match r {
                     Ok(()) => Notice {
                         ok: true,
@@ -550,7 +551,6 @@ pub struct RuneUi {
     overlay: OverlayHandle<Incoming>,
     tray: Arc<Mutex<Option<Tray>>>,
     tray_kind: Mutex<Option<tray::TrayKind>>,
-    notify: bool,
 }
 
 impl RuneUi {
@@ -558,16 +558,33 @@ impl RuneUi {
         app: AppHandle<Main>,
         overlay: OverlayHandle<Incoming>,
         tray: Arc<Mutex<Option<Tray>>>,
-        notify: bool,
     ) -> RuneUi {
         RuneUi {
             app,
             overlay,
             tray,
             tray_kind: Mutex::new(None),
-            notify,
         }
     }
+}
+
+/// Postet die Benachrichtigung „Verpasster Anruf“ über `post` (echt: `rune_notify::post`).
+/// Bewusst bei jedem Anruf neu und ohne beim Start gemerkten Wert: auf Linux meldet
+/// rune_notify erst `true`, wenn sein Hintergrund-Worker den Dienst gefunden hat.
+pub fn post_missed(
+    post: &dyn Fn(&rune_notify::Notification) -> bool,
+    call_id: &str,
+    reason: &str,
+) -> bool {
+    let n = rune_notify::Notification::new(format!("missed-{call_id}"), "Verpasster Anruf")
+        .body(format!("Claude hat angerufen: {reason}"))
+        .action("history", "Verlauf öffnen")
+        .info("call_id", call_id);
+    let ok = post(&n);
+    if !ok {
+        tracing::warn!("Benachrichtigung „Verpasster Anruf“ nicht gesendet: {reason}");
+    }
+    ok
 }
 
 impl UiSink for RuneUi {
@@ -594,7 +611,13 @@ impl UiSink for RuneUi {
         }
     }
 
-    fn show_overlay(&self) {
+    fn show_overlay(&self, reason: &str, note: Option<&str>) {
+        // Erst den Inhalt dieses Anrufs, dann zeigen: sonst blitzt der vorige Grund auf.
+        let (reason, note) = (reason.to_string(), note.map(str::to_string));
+        self.overlay.update(move |o, _| {
+            o.reason = reason;
+            o.note = note;
+        });
         self.overlay.show();
         // Das Overlay nimmt den Fokus nicht von selbst (FINDINGS.md).
         self.overlay.request_keys();
@@ -603,6 +626,7 @@ impl UiSink for RuneUi {
     fn hide_overlay(&self) {
         self.overlay.release_keys();
         self.overlay.hide();
+        self.overlay.update(|o, _| o.note = None);
     }
 
     fn open_call_window(&self) {
@@ -611,17 +635,7 @@ impl UiSink for RuneUi {
     }
 
     fn notify_missed(&self, call_id: &str, reason: &str) {
-        if !self.notify {
-            tracing::info!("Verpasster Anruf: {reason} (keine Benachrichtigungen)");
-            return;
-        }
-        let n = rune_notify::Notification::new(format!("missed-{call_id}"), "Verpasster Anruf")
-            .body(format!("Claude hat angerufen: {reason}"))
-            .action("history", "Verlauf öffnen")
-            .info("call_id", call_id);
-        if !rune_notify::post(&n) {
-            tracing::warn!("Benachrichtigung „Verpasster Anruf“ nicht gesendet");
-        }
+        post_missed(&rune_notify::post, call_id, reason);
     }
 
     fn status(&self, text: &str) {

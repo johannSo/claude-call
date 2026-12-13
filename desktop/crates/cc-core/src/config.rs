@@ -8,8 +8,14 @@ pub struct Config {
     pub server_url: Option<String>,
     pub idle_timeout_secs: u64,
     /// 0..1
+    #[serde(serialize_with = "two_decimals")]
     pub ringtone_volume: f32,
     pub device_name: String,
+}
+
+/// TOML kennt nur f64: aus `0.8f32` würde `0.800000011920929`. Zwei Nachkommastellen reichen.
+fn two_decimals<S: serde::Serializer>(v: &f32, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_f64((f64::from(*v) * 100.0).round() / 100.0)
 }
 
 impl Default for Config {
@@ -118,6 +124,25 @@ mod tests {
         };
         c.save(&path).unwrap();
         assert_eq!(Config::load(&path).unwrap(), c);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn save_writes_volume_with_two_decimals() {
+        let dir = std::env::temp_dir().join(format!("cc-core-config-v-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        for (v, want) in [
+            (0.8f32, "ringtone_volume = 0.8\n"),
+            (0.333, "ringtone_volume = 0.33\n"),
+        ] {
+            let c = Config {
+                ringtone_volume: v,
+                ..Config::default()
+            };
+            c.save(&path).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.contains(want), "{text}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

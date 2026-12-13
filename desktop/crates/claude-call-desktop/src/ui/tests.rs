@@ -7,7 +7,7 @@ use cc_core::protocol::CallRecord;
 use rune::{App, AppSpec, ElementInfo, Env, Key, KeyEvent, Mods, Runtime};
 
 use super::call_window::{CallPhase, CallVm, Line};
-use super::history::{HistoryRow, end_reason_text};
+use super::history::{Detail, HistoryRow, end_reason_text};
 use super::overlay::{self, Incoming};
 use super::{Act, Main, Page, WINDOW_SIZE, main_key, main_view};
 use crate::controller::Command;
@@ -284,7 +284,7 @@ fn history_maps_end_reasons() {
 }
 
 #[test]
-fn history_empty_and_detail() {
+fn history_empty_state_and_detail_transcript() {
     let (rt, _log) = main_runtime(|m| {
         m.page = Page::History;
         m.history.loaded = true;
@@ -292,6 +292,123 @@ fn history_empty_and_detail() {
     assert_eq!(
         text_of(&rt.elements(), "history-empty"),
         "Noch keine Anrufe"
+    );
+
+    // Detail: erst „Lädt …“, dann die Mitschrift; „Zurück“ und Esc schließen es.
+    let tz = chrono::FixedOffset::east_opt(3600).unwrap();
+    let row = HistoryRow::from_record(&record("ended", Some("user_hung_up")), &tz);
+    let (mut rt, _log) = main_runtime(move |m| {
+        m.page = Page::History;
+        m.history.loaded = true;
+        m.history.rows = vec![row.clone()];
+        m.history.detail = Some(Detail {
+            row,
+            lines: None,
+            error: None,
+        });
+    });
+    let els = rt.elements();
+    assert_eq!(text_of(&els, "detail-reason"), "Build fertig");
+    assert_eq!(text_of(&els, "detail-loading"), "Lädt …");
+    rt.update(|m, _| {
+        if let Some(d) = m.history.detail.as_mut() {
+            d.lines = Some(vec![
+                line(true, "Build ist durch.", false, false),
+                line(false, "Danke", false, false),
+            ]);
+        }
+    });
+    rt.frame(1.0 / 60.0);
+    let els = rt.elements();
+    assert_eq!(text_of(&els, "detail-lines/line-0/who"), "Claude");
+    assert_eq!(
+        text_of(&els, "detail-lines/line-0/text"),
+        "Build ist durch."
+    );
+    assert_eq!(text_of(&els, "detail-lines/line-1/who"), "Du");
+    rt.click("back");
+    assert!(rt.state.history.detail.is_none());
+
+    rt.update(|m, _| {
+        m.history.detail = Some(Detail {
+            row: m.history.rows[0].clone(),
+            lines: Some(Vec::new()),
+            error: None,
+        })
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(text_of(&rt.elements(), "detail-empty"), "Keine Mitschrift");
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::NONE,
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.history.detail.is_none());
+}
+
+#[test]
+fn settings_save_sends_only_changes_and_rejects_empty_name() {
+    use super::settings::PairState;
+    use crate::controller::{Reply, UserSettings};
+    let (mut rt, log) = main_runtime(|m| {
+        m.page = Page::Settings;
+        m.settings.pair = PairState::Paired {
+            server: "https://call.example.org".into(),
+        };
+    });
+    // Nur die Lautstärke geändert: nur sie geht an den Controller.
+    rt.click("volume-plus");
+    rt.frame(1.0 / 60.0);
+    rt.click("save");
+    assert_eq!(
+        log.lock().unwrap().as_slice(),
+        [Command::SaveSettings(UserSettings {
+            ringtone_volume: Some(0.9),
+            ..UserSettings::default()
+        })]
+    );
+    // Nach der Bestätigung gilt der Wert als gespeichert: ohne Änderung kein Befehl.
+    rt.update(|m, _| m.reply(Reply::SettingsSaved(Ok(()))));
+    rt.frame(1.0 / 60.0);
+    rt.click("save");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(log.lock().unwrap().len(), 1);
+    assert_eq!(
+        text_of(&rt.elements(), "save-actions-notice"),
+        "Keine Änderungen"
+    );
+    // Leerer Gerätename: abgelehnt, mit Hinweis.
+    rt.update(|m, _| m.settings.device_name = rune::TextEdit::new("   "));
+    rt.frame(1.0 / 60.0);
+    rt.click("save");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(log.lock().unwrap().len(), 1);
+    assert_eq!(
+        text_of(&rt.elements(), "save-actions-notice"),
+        "Gerätename darf nicht leer sein"
+    );
+}
+
+#[test]
+fn missed_call_posts_every_time_without_startup_gate() {
+    // Auf Linux meldet rune_notify erst `true`, wenn der Hintergrund-Worker geantwortet hat.
+    // Deshalb wird jeder verpasste Anruf gepostet, egal was beim Start galt.
+    let seen = Mutex::new(Vec::new());
+    let answers = Mutex::new(vec![true, false]);
+    let post = |n: &rune_notify::Notification| {
+        seen.lock().unwrap().push(n.clone());
+        answers.lock().unwrap().pop().unwrap()
+    };
+    assert!(!super::post_missed(&post, "c1", "Build fertig"));
+    assert!(super::post_missed(&post, "c2", "Build fertig"));
+    let seen = seen.into_inner().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(
+        seen[0],
+        rune_notify::Notification::new("missed-c1", "Verpasster Anruf")
+            .body("Claude hat angerufen: Build fertig")
+            .action("history", "Verlauf öffnen")
+            .info("call_id", "c1")
     );
 }
 
@@ -335,8 +452,9 @@ fn settings_pair_and_unpair() {
     let Command::SaveSettings(s) = &log[1] else {
         panic!("{log:?}")
     };
-    assert_eq!(s.idle_timeout_secs, 3 * 60);
-    assert!((s.ringtone_volume - 0.7).abs() < 1e-6);
+    assert_eq!(s.idle_timeout_secs, Some(3 * 60));
+    assert!((s.ringtone_volume.unwrap() - 0.7).abs() < 1e-6);
+    assert_eq!(s.device_name, None);
 }
 
 #[test]

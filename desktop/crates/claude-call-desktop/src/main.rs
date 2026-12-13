@@ -59,6 +59,7 @@ fn main() -> ExitCode {
     };
     if headless {
         rt.block_on(run_controller(parts, Box::new(HeadlessUi::default())));
+        rt.shutdown_timeout(Duration::from_secs(1));
         ExitCode::SUCCESS
     } else {
         run_ui(rt, parts)
@@ -253,8 +254,10 @@ fn run_ui(rt: tokio::runtime::Runtime, parts: Parts) -> ExitCode {
     let app = app.args(Vec::new());
     let handle = app.handle();
 
-    // Ohne diesen Aufruf beim Start schickt das erste `post()` nichts (FINDINGS.md).
-    let notify = rune_notify::available();
+    // Startet rune_notifys Hintergrund-Worker, damit der Dienst gefunden ist, bevor der erste
+    // verpasste Anruf kommt. Kein Merken des Ergebnisses: auf Linux ist es hier noch `false`
+    // (siehe `ui::post_missed`).
+    rune_notify::prepare();
     {
         let h = handle.clone();
         rune_notify::on_click(move |c| {
@@ -279,14 +282,15 @@ fn run_ui(rt: tokio::runtime::Runtime, parts: Parts) -> ExitCode {
     };
     let tray = Arc::new(Mutex::new(ui::start_tray(&handle, Arc::clone(&act), quit)));
     ui::start_clock(&handle);
-    let sink = ui::RuneUi::new(handle.clone(), overlay, tray, notify);
+    let sink = ui::RuneUi::new(handle.clone(), overlay, tray);
 
     let h = handle.clone();
     let spawned = std::thread::Builder::new()
         .name("controller".into())
         .spawn(move || {
             rt.block_on(run_controller(parts, Box::new(sink)));
-            drop(rt);
+            // Hängende Blocking-Tasks (Audiogeräte) sollen das Beenden nicht aufhalten.
+            rt.shutdown_timeout(Duration::from_secs(1));
             h.quit();
         });
     if let Err(e) = spawned {

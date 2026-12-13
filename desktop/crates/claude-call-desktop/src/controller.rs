@@ -77,13 +77,17 @@ pub enum Command {
     Quit,
 }
 
-/// Was die Einstellungen der Oberfläche ändern können.
-#[derive(Debug, Clone, PartialEq)]
+/// Was „Speichern“ in den Einstellungen ändert. `None` heißt: unverändert lassen (so wird ein
+/// Wert aus `config.toml`, den das Formular nur gerundet zeigt, nicht überschrieben).
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct UserSettings {
-    pub idle_timeout_secs: u64,
-    pub ringtone_volume: f32,
-    pub device_name: String,
+    pub idle_timeout_secs: Option<u64>,
+    pub ringtone_volume: Option<f32>,
+    pub device_name: Option<String>,
 }
+
+/// Hinweis, wenn der Gerätename leer ist.
+pub const EMPTY_DEVICE_NAME: &str = "Gerätename darf nicht leer sein";
 
 /// Kopplung aus Sicht der Oberfläche.
 #[derive(Debug, Clone, PartialEq)]
@@ -115,7 +119,8 @@ pub enum Reply {
 /// Die Oberfläche. Die Methoden laufen in der Controller-Schleife und dürfen nicht blockieren.
 pub trait UiSink: Send {
     fn snapshot(&self, s: &Snapshot);
-    fn show_overlay(&self);
+    /// Overlay zeigen; `reason` und `note` gehören zu diesem Anruf (nicht zum vorigen).
+    fn show_overlay(&self, reason: &str, note: Option<&str>);
     fn hide_overlay(&self);
     fn open_call_window(&self);
     fn notify_missed(&self, call_id: &str, reason: &str);
@@ -246,9 +251,15 @@ impl Accounts for SystemAccounts {
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
                 let mut cfg = Config::load(&path).map_err(|e| e.to_string())?;
-                cfg.idle_timeout_secs = s.idle_timeout_secs;
-                cfg.ringtone_volume = s.ringtone_volume.clamp(0.0, 1.0);
-                cfg.device_name = s.device_name;
+                if let Some(secs) = s.idle_timeout_secs {
+                    cfg.idle_timeout_secs = secs;
+                }
+                if let Some(v) = s.ringtone_volume {
+                    cfg.ringtone_volume = v.clamp(0.0, 1.0);
+                }
+                if let Some(name) = s.device_name {
+                    cfg.device_name = name;
+                }
                 cfg.save(&path).map_err(|e| e.to_string())
             })
             .await
@@ -840,11 +851,21 @@ impl Controller {
                 });
             }
             Command::Unpair => self.unpair(),
-            Command::SaveSettings(s) => {
-                self.settings.ringtone_volume = s.ringtone_volume.clamp(0.0, 1.0);
-                self.settings.device_name = s.device_name.clone();
-                if let Some(f) = &self.idle_hook {
-                    f(s.idle_timeout_secs);
+            Command::SaveSettings(mut s) => {
+                if let Some(name) = &mut s.device_name {
+                    *name = name.trim().to_string();
+                    if name.is_empty() {
+                        self.ui
+                            .reply(Reply::SettingsSaved(Err(EMPTY_DEVICE_NAME.into())));
+                        return;
+                    }
+                    self.settings.device_name = name.clone();
+                }
+                if let Some(v) = s.ringtone_volume {
+                    self.settings.ringtone_volume = v.clamp(0.0, 1.0);
+                }
+                if let (Some(f), Some(secs)) = (&self.idle_hook, s.idle_timeout_secs) {
+                    f(secs);
                 }
                 let fut = self.accounts.as_ref().map(|a| a.save(s));
                 self.answer(async move {
@@ -887,14 +908,20 @@ impl Controller {
     fn unpair(&mut self) {
         tracing::info!("Entkoppeln");
         // Zuerst die Maschine: ein laufendes Gespräch legt noch mit dem alten Token auf.
+        // Über den Audio-WebSocket steht das Auflegen dann schon in dessen Sendewarteschlange;
+        // REST-Hangups laufen als Tasks. Das Gerät wird erst gelöscht, wenn sie fertig sind,
+        // sonst käme das Auflegen mit einem schon ungültigen Token an.
         self.input(Input::Unpaired);
         if let Some(net) = self.net.take() {
+            let hangups = std::mem::take(&mut self.hangups);
             let fut = net.unpair();
-            tokio::spawn(async move {
+            // Steht wieder in `hangups`, damit auch ein Beenden darauf wartet.
+            self.hangups.push(tokio::spawn(async move {
+                futures_util::future::join_all(hangups).await;
                 if let Err(e) = fut.await {
                     tracing::warn!("Entkoppeln auf dem Server: {e}");
                 }
-            });
+            }));
         }
         self.pending = None;
         self.store_issue = None;
@@ -1104,7 +1131,10 @@ impl Controller {
     fn effect(&mut self, e: Effect) {
         tracing::debug!("Effekt: {e:?}");
         match e {
-            Effect::ShowOverlay => self.ui.show_overlay(),
+            Effect::ShowOverlay => match self.machine.snapshot().call {
+                CallView::Ringing { reason, note, .. } => self.ui.show_overlay(&reason, note),
+                _ => self.ui.show_overlay("", None),
+            },
             Effect::HideOverlay => self.ui.hide_overlay(),
             Effect::OpenCallWindow => self.ui.open_call_window(),
             Effect::NotifyMissed { call_id, reason } => self.ui.notify_missed(&call_id, &reason),
@@ -1467,8 +1497,8 @@ impl UiSink for HeadlessUi {
             _ => {}
         }
     }
-    fn show_overlay(&self) {
-        tracing::info!("Claude ruft an – annehmen mit `claude-call accept`");
+    fn show_overlay(&self, reason: &str, _note: Option<&str>) {
+        tracing::info!("Claude ruft an ({reason}) – annehmen mit `claude-call accept`");
     }
     fn hide_overlay(&self) {
         tracing::debug!("Overlay aus");
@@ -1659,6 +1689,8 @@ mod tests {
         /// Werte, die `run_events` im Presence-Watch gesehen hat.
         presence: Vec<(bool, bool)>,
         unpair: usize,
+        /// Wie viele REST-Hangups fertig waren, als `DELETE /devices/me` lief.
+        unpair_after_hangups: Vec<usize>,
     }
 
     struct FakeNet {
@@ -1722,8 +1754,14 @@ mod tests {
             Box::pin(async move { Ok(vec![rec]) })
         }
         fn unpair(&self) -> BoxFut<Result<(), NetError>> {
-            self.calls.lock().unwrap().unpair += 1;
-            Box::pin(async { Ok(()) })
+            let calls = Arc::clone(&self.calls);
+            Box::pin(async move {
+                let mut c = calls.lock().unwrap();
+                c.unpair += 1;
+                let done = c.hangup_done.len();
+                c.unpair_after_hangups.push(done);
+                Ok(())
+            })
         }
         fn connect_audio(&self, call_id: &str) -> BoxFut<Result<AudioLink, NetError>> {
             self.calls.lock().unwrap().audio.push(call_id.into());
@@ -1758,8 +1796,10 @@ mod tests {
         fn snapshot(&self, s: &Snapshot) {
             *self.last.lock().unwrap() = Some(s.clone());
         }
-        fn show_overlay(&self) {
-            self.log.lock().unwrap().push("show_overlay".into());
+        fn show_overlay(&self, reason: &str, note: Option<&str>) {
+            let mut log = self.log.lock().unwrap();
+            log.push("show_overlay".into());
+            log.push(format!("overlay:{reason}:{note:?}"));
         }
         fn hide_overlay(&self) {
             self.log.lock().unwrap().push("hide_overlay".into());
@@ -1809,7 +1849,7 @@ mod tests {
         }
         fn save(&self, s: UserSettings) -> BoxFut<Result<(), String>> {
             self.log.lock().unwrap().push(format!(
-                "save:{}:{}:{}",
+                "save:{:?}:{:?}:{:?}",
                 s.idle_timeout_secs, s.ringtone_volume, s.device_name
             ));
             Box::pin(async { Ok(()) })
@@ -2460,12 +2500,50 @@ mod tests {
         r.status("Nicht gekoppelt").await;
         until("Antwort", || r.logged("Unpaired")).await;
         assert!(r.logged("account:Unpaired"));
-        assert_eq!(calls.lock().unwrap().unpair, 1);
+        until("DELETE /devices/me", || calls.lock().unwrap().unpair == 1).await;
         assert_eq!(log.lock().unwrap().as_slice(), ["forget:http://srv"]);
         // Kein Neuverbinden, auch nicht nach dem Aufwachen.
         r.inlets.sleep.send(false).await.unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(r.conns.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn controller_unpair_deletes_device_after_rest_hangup() {
+        let (net, calls, conns, audios) = fake_net(Ok(()));
+        // Kein Audio-WebSocket: das Auflegen geht per REST und dauert.
+        net.hold_audio
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        *net.hangup_delay.lock().unwrap() = Duration::from_millis(500);
+        let accounts = Arc::new(FakeAccounts {
+            net: Arc::clone(&net),
+            log: Arc::new(Mutex::new(Vec::new())),
+        });
+        let mut r = rig_full(
+            Creds::Ready(net),
+            Arc::clone(&calls),
+            conns,
+            audios,
+            Some(accounts),
+        );
+        let (_conn, _audio) = r.start_call(false).await;
+        r.ctl().send(Command::Unpair);
+        until("DELETE /devices/me", || calls.lock().unwrap().unpair == 1).await;
+        let c = calls.lock().unwrap();
+        assert_eq!(c.hangup, vec!["c1".to_string()]);
+        // Erst aufgelegt (mit dem alten Token), dann das Gerät gelöscht.
+        assert_eq!(c.unpair_after_hangups, vec![1]);
+    }
+
+    #[tokio::test]
+    async fn controller_show_overlay_passes_reason() {
+        let mut r = rig(Ok(()));
+        let conn = r.connected().await;
+        conn.out.send(ringing("c1")).await.unwrap();
+        until("Overlay mit Grund", || {
+            r.logged("overlay:Build fertig:None")
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -2497,13 +2575,48 @@ mod tests {
         inlets.control.send(Command::LoadHistory);
         until("Verlauf", || has("history:1")).await;
         inlets.control.send(Command::SaveSettings(UserSettings {
-            idle_timeout_secs: 300,
-            ringtone_volume: 0.25,
-            device_name: "Laptop".into(),
+            idle_timeout_secs: Some(300),
+            ringtone_volume: Some(0.25),
+            device_name: Some("Laptop".into()),
         }));
         until("Gespeichert", || has("saved:Ok(())")).await;
         assert_eq!(idle.lock().unwrap().as_slice(), [300]);
-        assert_eq!(log.lock().unwrap().as_slice(), ["save:300:0.25:Laptop"]);
+        // Nur Geändertes geht weiter; der Idle-Timeout bleibt dann unberührt.
+        inlets.control.send(Command::SaveSettings(UserSettings {
+            ringtone_volume: Some(0.5),
+            ..UserSettings::default()
+        }));
+        until("zweimal gespeichert", || {
+            ui.log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|l| *l == "saved:Ok(())")
+                .count()
+                == 2
+        })
+        .await;
+        assert_eq!(idle.lock().unwrap().as_slice(), [300]);
+        // Ein leerer Gerätename wird abgelehnt und nicht gespeichert.
+        inlets.control.send(Command::SaveSettings(UserSettings {
+            device_name: Some("  ".into()),
+            ..UserSettings::default()
+        }));
+        until("abgelehnt", || {
+            ui.log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.starts_with("saved:Err"))
+        })
+        .await;
+        assert_eq!(
+            log.lock().unwrap().as_slice(),
+            [
+                "save:Some(300):Some(0.25):Some(\"Laptop\")",
+                "save:None:Some(0.5):None"
+            ]
+        );
         drop((calls, conns, audios));
         inlets.control.send(Command::Quit);
         task.await.unwrap();

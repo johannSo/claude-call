@@ -71,7 +71,7 @@ impl UiSink for AutoAccept {
         }
         *self.last.lock().unwrap() = Some(s.clone());
     }
-    fn show_overlay(&self) {
+    fn show_overlay(&self, _reason: &str, _note: Option<&str>) {
         println!("Overlay: Anruf klingelt, nehme an");
         self.ctl.accept();
     }

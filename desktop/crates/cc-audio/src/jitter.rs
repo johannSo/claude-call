@@ -92,7 +92,11 @@ impl JitterBuffer {
         if self.misses <= MAX_CONCEAL {
             Popped::Conceal
         } else {
+            // Längere Pause (z. B. zwischen zwei Äußerungen): Der nächste Vorlauf des
+            // Servers ist ein frischer Anfang und wird nicht gekürzt.
             self.playing = false;
+            self.trim = false;
+            self.over_target = 0;
             Popped::Silence
         }
     }
@@ -290,6 +294,30 @@ mod tests {
             seq += 1;
         }
         assert_eq!(jb.fill_ms(), 60);
+    }
+
+    /// Eine Pause zwischen zwei Äußerungen endet in Stille. Der Vorlauf der nächsten
+    /// Äußerung (120 ms) darf danach nicht mitten im Satz gekürzt werden.
+    #[test]
+    fn jitter_no_trim_after_pause_between_utterances() {
+        let mut jb = JitterBuffer::default();
+        let mut seq = 0;
+        for _ in 0..6 {
+            jb.push(seq, pkt(seq));
+            seq += 1;
+        }
+        while matches!(jb.pop(), Popped::Packet(_)) {}
+        while jb.pop() != Popped::Silence {}
+        for _ in 0..6 {
+            jb.push(seq, pkt(seq));
+            seq += 1;
+        }
+        for _ in 0..300 {
+            assert!(matches!(jb.pop(), Popped::Packet(_)));
+            jb.push(seq, pkt(seq));
+            seq += 1;
+        }
+        assert_eq!(jb.fill_ms(), 120);
     }
 
     /// Ohne Leerlauf bleibt der Vorlauf des Servers (bis `max_ms`) erhalten.

@@ -62,8 +62,10 @@ jobs:
       - uses: actions/checkout@v4
       - name: Rust (aus rust-toolchain.toml)
         run: |
-          rustup toolchain install --profile minimal --component rustfmt --component clippy "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
-          rustup show active-toolchain
+          channel="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
+          rustup toolchain install --profile minimal --component rustfmt --component clippy "$channel"
+          rustup default "$channel"
+          rustc --version
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop

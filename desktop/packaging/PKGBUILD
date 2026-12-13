@@ -9,31 +9,33 @@ license=('MIT')
 depends=(opus webrtc-audio-processing-1 alsa-lib dbus)
 makedepends=(rust cargo pkgconf)
 options=(!lto)
-source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+# Eigenes Tag-Schema: `v*` sind Server-Releases (ohne Desktop-Release), `desktop-v*` die der Desktop-App.
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/desktop-v$pkgver.tar.gz")
+# Erst ausfüllen (`updpkgsums`), wenn das Tag `desktop-v$pkgver` existiert.
 sha256sums=('SKIP')
 
 prepare() {
-  cd "$srcdir/claude-call-$pkgver/desktop"
+  cd "$srcdir/claude-call-desktop-v$pkgver/desktop"
   export RUSTUP_TOOLCHAIN=stable
   cargo fetch --locked --target "$CARCH-unknown-linux-gnu"
 }
 
 build() {
-  cd "$srcdir/claude-call-$pkgver/desktop"
+  cd "$srcdir/claude-call-desktop-v$pkgver/desktop"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
   cargo build --release --locked --frozen
 }
 
 check() {
-  cd "$srcdir/claude-call-$pkgver/desktop"
+  cd "$srcdir/claude-call-desktop-v$pkgver/desktop"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
   cargo test --release --locked --frozen --workspace
 }
 
 package() {
-  cd "$srcdir/claude-call-$pkgver"
+  cd "$srcdir/claude-call-desktop-v$pkgver"
   install -Dm755 desktop/target/release/claude-call "$pkgdir/usr/bin/claude-call"
   install -Dm644 desktop/packaging/dev.claudecall.Desktop.desktop \
     "$pkgdir/usr/share/applications/dev.claudecall.Desktop.desktop"

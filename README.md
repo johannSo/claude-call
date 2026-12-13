@@ -76,14 +76,14 @@ makepkg -si
 
 Es installiert `claude-call`, die `.desktop`-Datei, das Icon und die User-Unit. Zum Bauen braucht es `rust`, `cargo` und `pkgconf`, zur Laufzeit `opus`, `webrtc-audio-processing-1`, `alsa-lib` und `dbus`.
 
-Andere Distributionen: das AppImage bauen (braucht Rust, `curl`, `strip` und die Entwicklungspakete von `libopus` und `webrtc-audio-processing-1`). Es bringt `libopus` und `libwebrtc-audio-processing-1` mit; glibc, Grafiktreiber, Wayland und D-Bus kommen vom System.
+Andere Distributionen: das AppImage bauen. Es braucht Rust, `curl`, `python3`, `sha256sum`, `strip` und die Entwicklungspakete von `libopus` und `webrtc-audio-processing-1`. Es bringt `libopus` und `libwebrtc-audio-processing-1` mit; glibc, libstdc++, Grafiktreiber, Wayland und D-Bus kommen vom System. Gebaut wird gegen glibc und libstdc++ des Build-Rechners: Das AppImage läuft auf Systemen mit gleicher oder neuerer Version. Für ältere Systeme auf der ältesten Zieldistribution bauen.
 
 ```bash
 desktop/packaging/build-appimage.sh
 desktop/dist/Claude_Call-x86_64.AppImage --help
 ```
 
-Das Skript lädt `appimagetool` in einer festen Version nach `~/.cache/claude-call-desktop/` und prüft dessen Prüfsumme.
+Das Skript lädt `appimagetool` und die AppImage-Runtime in festen Versionen nach `~/.cache/claude-call-desktop/` und prüft deren Prüfsummen.
 
 ### Koppeln
 
@@ -101,7 +101,17 @@ Das Token landet im Schlüsselbund (Secret Service), die Einstellungen in `~/.co
 systemctl --user enable --now claude-call
 ```
 
-Die Unit hängt an `graphical-session.target`. Das Log steht im Journal: `journalctl --user -u claude-call -f`. Ohne Oberfläche, nur mit Log, läuft `claude-call --headless`.
+Die Unit hängt an `graphical-session.target`. KDE Plasma startet es selbst. Unter Hyprland und anderen Compositoren wird es nur erreicht, wenn man mit `uwsm` startet oder es selbst anstößt, z. B. in `hyprland.conf`:
+
+```
+exec-once = dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP && systemctl --user start graphical-session.target
+```
+
+Alternativ ohne systemd: die `.desktop`-Datei nach `~/.config/autostart/` kopieren (`cp /usr/share/applications/dev.claudecall.Desktop.desktop ~/.config/autostart/`), wenn der Compositor XDG-Autostart ausführt. Das Log steht im Journal: `journalctl --user -u claude-call -f`. Ohne Oberfläche, nur mit Log, läuft `claude-call --headless`.
+
+### Release
+
+Die Desktop-App hat eigene Tags: `git tag desktop-v0.1.0 && git push origin desktop-v0.1.0`. Der Server-Workflow läuft nur für `v*` und wird davon nicht ausgelöst. Danach im PKGBUILD `updpkgsums` ausführen.
 
 ### Tastenkürzel und Kommandozeile
 

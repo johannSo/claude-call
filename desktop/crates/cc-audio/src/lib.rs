@@ -1,9 +1,11 @@
-//! Audio des Desktop-Clients: Opus, Resampling und Jitter-Buffer.
+//! Audio des Desktop-Clients: Opus, Resampling, Jitter-Buffer und Echo-Unterdrückung.
 
+pub mod apm;
 pub mod codec;
 pub mod jitter;
 pub mod resample;
 
+pub use apm::Apm;
 pub use codec::{Decoder, Encoder, FRAME, RATE};
 pub use jitter::{JitterBuffer, Popped};
 pub use resample::Resampler;
@@ -17,6 +19,8 @@ pub enum AudioError {
     Codec(String),
     /// Der Resampler ließ sich nicht anlegen.
     Resample(String),
+    /// WebRTC-APM ließ sich nicht anlegen oder einstellen.
+    Apm(String),
 }
 
 impl fmt::Display for AudioError {
@@ -24,6 +28,7 @@ impl fmt::Display for AudioError {
         match self {
             AudioError::Codec(m) => write!(f, "Opus: {m}"),
             AudioError::Resample(m) => write!(f, "Resampling: {m}"),
+            AudioError::Apm(m) => write!(f, "Audioverarbeitung: {m}"),
         }
     }
 }

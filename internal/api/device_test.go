@@ -101,6 +101,7 @@ type deviceEnv struct {
 	inbox *pushInbox
 	calls *call.Manager
 	hub   *devicehub.Hub
+	bus   *events.Bus
 }
 
 func newDeviceEnv(t *testing.T) *deviceEnv {
@@ -144,7 +145,7 @@ func newDeviceEnv(t *testing.T) *deviceEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := &deviceEnv{t: t, srv: srv, st: st, inbox: inbox, calls: calls, hub: hub}
+	e := &deviceEnv{t: t, srv: srv, st: st, inbox: inbox, calls: calls, hub: hub, bus: bus}
 	var reg struct {
 		DeviceToken    string `json:"device_token"`
 		VAPIDPublicKey string `json:"vapid_public_key"`

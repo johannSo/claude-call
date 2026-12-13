@@ -20,7 +20,7 @@ import (
 
 var (
 	ErrBusy        = errors.New("busy")
-	ErrNoDevice    = errors.New("Kein Gerät gekoppelt oder kein Gerät mit UnifiedPush gefunden")
+	ErrNoDevice    = errors.New("Kein Gerät erreichbar: kein Handy mit UnifiedPush und kein verbundener Desktop")
 	ErrQuietHours  = errors.New("Ruhezeit ist aktiv")
 	ErrRateLimited = errors.New("Anruflimit pro Stunde erreicht")
 	ErrNotFound    = errors.New("Anruf nicht gefunden")
@@ -44,8 +44,9 @@ type Pusher interface {
 	Send(ctx context.Context, d *store.Device, msg push.Message, ttl time.Duration, urgent bool) error
 }
 
-// DesktopState is what the hub knows about a desktop's event connection.
-type DesktopState struct{ Connected, Active, DND bool }
+// DesktopState is what the hub knows about a desktop's event connection. PresenceKnown is
+// false until the connection reported its presence; until then Active and DND mean nothing.
+type DesktopState struct{ Connected, PresenceKnown, Active, DND bool }
 
 // Desktops gives the manager access to connected desktops.
 type Desktops interface {
@@ -156,7 +157,9 @@ func (m *Manager) Start(ctx context.Context, o StartOptions) (*Call, error) {
 }
 
 // ring notifies all targets in parallel: phones by push, desktops over their event connection.
-// A target that cannot be reached is dropped; if none is left, the call ends with "push_failed".
+// A target that cannot be reached no longer counts as ringing but is kept as unreached: a push can
+// arrive despite an error, so it still gets the cancellation. If no target is left, the call ends
+// with "push_failed".
 func (m *Manager) ring(ctx context.Context, c *Call, targets []*store.Device) error {
 	expires := c.expiresAt()
 	timeout := time.Duration(c.cfg.RingTimeoutSec) * time.Second
@@ -178,25 +181,23 @@ func (m *Manager) ring(ctx context.Context, c *Call, targets []*store.Device) er
 	}
 	wg.Wait()
 
-	var rung []*store.Device
 	var failed, failMsgs []string
 	for i, err := range errs {
 		if err != nil {
 			m.log.Warn("ringing failed", "call", c.ID, "device", targets[i].Name, "err", err)
 			failed = append(failed, targets[i].Name)
 			failMsgs = append(failMsgs, err.Error())
-			continue
 		}
-		rung = append(rung, targets[i])
 	}
-	c.resendCancel(rung)
+	c.resendCancel(targets)
 	if len(failed) == 0 {
 		return nil
 	}
 	c.mu.Lock()
 	for i, err := range errs {
-		if err != nil {
+		if _, ok := c.targets[targets[i].ID]; err != nil && ok {
 			delete(c.targets, targets[i].ID)
+			c.unreached = append(c.unreached, targets[i])
 		}
 	}
 	none := c.status == StatusRinging && len(c.targets) == 0
@@ -220,6 +221,7 @@ func (m *Manager) pickTargets(ctx context.Context, hint string) ([]*store.Device
 	}
 	phoneCanRing := func(d *store.Device) bool { return d.PushEndpoint != "" && d.PushStatus != "gone" }
 	hint = strings.TrimSpace(strings.ToLower(hint))
+	// With a hint the presence does not matter: the device rings even in "do not disturb".
 	if hint != "" {
 		for _, d := range devs {
 			if strings.ToLower(d.ID) != hint && strings.ToLower(d.Name) != hint {
@@ -230,7 +232,7 @@ func (m *Manager) pickTargets(ctx context.Context, hint string) ([]*store.Device
 				return []*store.Device{d}, nil
 			}
 		}
-		return nil, fmt.Errorf("Gerät %q nicht gefunden oder ohne UnifiedPush", hint)
+		return nil, fmt.Errorf("Gerät %q nicht gefunden, ohne UnifiedPush oder nicht verbunden", hint)
 	}
 
 	var out, idleDesktops []*store.Device
@@ -244,7 +246,7 @@ func (m *Manager) pickTargets(ctx context.Context, hint string) ([]*store.Device
 			continue
 		}
 		switch s := m.desktops.State(d.ID); {
-		case !s.Connected || s.DND:
+		case !s.Connected || !s.PresenceKnown || s.DND:
 		case s.Active:
 			out = append(out, d)
 		default:
@@ -272,26 +274,36 @@ func (m *Manager) cancelOn(devs []*store.Device, callID, why string) {
 	}
 }
 
-// DesktopChanged is called when a desktop connects or reports its presence. A ringing call that
-// was not started for one device starts ringing on the desktop if it is connected, not in
-// "do not disturb" and active (or no phone rings). A desktop that already is a target gets
-// call.ringing again, e.g. after a reconnect; a target that goes inactive stays a target.
+// DesktopChanged is called when a desktop reports its presence. A ringing call that was not
+// started for one device starts ringing on the desktop if it is connected, not in "do not
+// disturb" and active (or no phone rings); so does a target whose ring failed. A desktop that
+// already is a target gets call.ringing again, e.g. after a reconnect; a target that goes
+// inactive stays a target. A target of a call that no longer rings gets the cancellation again
+// (it may have missed it while disconnected), unless it answered the call.
 func (m *Manager) DesktopChanged(ctx context.Context, deviceID string) {
 	d, err := m.st.GetDevice(ctx, deviceID)
 	if err != nil || d.Kind != store.KindDesktop {
 		return
 	}
 	s := m.desktops.State(deviceID)
+	if !s.PresenceKnown {
+		return
+	}
 	for _, c := range m.live() {
 		c.mu.Lock()
+		_, known := c.targets[deviceID]
+		unreached := c.isUnreachedLocked(deviceID)
 		if c.status != StatusRinging {
 			c.mu.Unlock()
+			if known || unreached {
+				c.resendCancel([]*store.Device{d}) // skips the device that answered
+			}
 			continue
 		}
-		_, known := c.targets[deviceID]
 		joins := !known && c.TargetID == "" && s.Connected && !s.DND && (s.Active || !c.ringsOnPhoneLocked())
 		if joins {
 			c.targets[deviceID] = d
+			c.forgetUnreachedLocked(deviceID)
 		}
 		c.mu.Unlock()
 		if !known && !joins {
@@ -316,6 +328,7 @@ func (m *Manager) DeviceRemoved(deviceID string) {
 		answered := c.answeredByLocked(deviceID)
 		_, target := c.targets[deviceID]
 		delete(c.targets, deviceID)
+		c.forgetUnreachedLocked(deviceID)
 		none := c.status == StatusRinging && len(c.targets) == 0
 		c.mu.Unlock()
 		switch {

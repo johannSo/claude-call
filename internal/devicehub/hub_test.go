@@ -54,11 +54,11 @@ func TestAttachReplacesOldConnection(t *testing.T) {
 func TestPresence(t *testing.T) {
 	h := New()
 	detach := h.Attach("d1", &fakeConn{})
-	if s := h.State("d1"); !s.Connected || s.Active || s.DND {
+	if s := h.State("d1"); !s.Connected || s.PresenceKnown || s.Active || s.DND {
 		t.Fatalf("after attach: %+v", s)
 	}
 	h.SetPresence("d1", true, false)
-	if s := h.State("d1"); !s.Active || s.DND {
+	if s := h.State("d1"); !s.PresenceKnown || !s.Active || s.DND {
 		t.Fatalf("after presence: %+v", s)
 	}
 	h.SetPresence("d1", true, true)
@@ -66,8 +66,13 @@ func TestPresence(t *testing.T) {
 		t.Fatalf("dnd not set: %+v", s)
 	}
 	detach()
-	if s := h.State("d1"); s.Connected || s.Active || s.DND {
+	if s := h.State("d1"); s.Connected || s.PresenceKnown || s.Active || s.DND {
 		t.Fatalf("after detach: %+v", s)
+	}
+	// A new connection starts without a known presence again.
+	h.Attach("d1", &fakeConn{})
+	if s := h.State("d1"); !s.Connected || s.PresenceKnown {
+		t.Fatalf("after reattach: %+v", s)
 	}
 }
 

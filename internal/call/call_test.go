@@ -75,7 +75,9 @@ type fakePusher struct {
 	msgs []push.Message
 	to   []string // device ID per entry in msgs
 	fail map[string]error
-	on   func(deviceID string, m push.Message)
+	// failType limits fail to pushes of this type, if set.
+	failType string
+	on       func(deviceID string, m push.Message)
 	// before runs at the start of Send; it can block to make a push slow.
 	before func(deviceID string, m push.Message)
 }
@@ -88,7 +90,7 @@ func (p *fakePusher) Send(ctx context.Context, d *store.Device, m push.Message, 
 		before(d.ID, m)
 	}
 	p.mu.Lock()
-	if err := p.fail[d.ID]; err != nil {
+	if err := p.fail[d.ID]; err != nil && (p.failType == "" || p.failType == m.Type) {
 		p.mu.Unlock()
 		return err
 	}
@@ -131,6 +133,7 @@ type fakeDesktops struct {
 	mu     sync.Mutex
 	states map[string]DesktopState
 	msgs   map[string][]map[string]any
+	down   map[string]bool // Send fails although the state says connected
 }
 
 func (f *fakeDesktops) State(deviceID string) DesktopState {
@@ -142,7 +145,7 @@ func (f *fakeDesktops) State(deviceID string) DesktopState {
 func (f *fakeDesktops) Send(deviceID string, v any) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if !f.states[deviceID].Connected {
+	if !f.states[deviceID].Connected || f.down[deviceID] {
 		return false
 	}
 	f.msgs[deviceID] = append(f.msgs[deviceID], v.(map[string]any))
@@ -225,7 +228,7 @@ func newHarness(t *testing.T, mut func(*config.CallSettings)) *harness {
 		mut(&s.Call)
 	}
 	p := &fakePusher{fail: map[string]error{}}
-	d := &fakeDesktops{states: map[string]DesktopState{}, msgs: map[string][]map[string]any{}}
+	d := &fakeDesktops{states: map[string]DesktopState{}, msgs: map[string][]map[string]any{}, down: map[string]bool{}}
 	m := NewManager(st, &fakeVoice{text: "hallo welt"}, p, d, events.NewBus(), ss, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	m.testCallSettings = &s.Call
 	return &harness{t: t, m: m, pusher: p, desk: d, dev: dev}
@@ -490,8 +493,8 @@ func TestRingsAllPhonesAndActiveDesktops(t *testing.T) {
 	phone2 := h.addDevice("phone2", store.KindAndroid, true)
 	active := h.addDevice("desk-active", store.KindDesktop, false)
 	idle := h.addDevice("desk-idle", store.KindDesktop, false)
-	h.desk.set(active.ID, DesktopState{Connected: true, Active: true})
-	h.desk.set(idle.ID, DesktopState{Connected: true})
+	h.desk.set(active.ID, DesktopState{Connected: true, PresenceKnown: true, Active: true})
+	h.desk.set(idle.ID, DesktopState{Connected: true, PresenceKnown: true})
 
 	c := h.ring(StartOptions{Reason: "test"})
 	for _, id := range []string{h.dev.ID, phone2.ID} {
@@ -520,8 +523,8 @@ func TestInactiveDesktopRingsWhenNoPhone(t *testing.T) {
 	h.m.st.DeleteDevice(context.Background(), h.dev.ID)
 	idle := h.addDevice("desk-idle", store.KindDesktop, false)
 	dnd := h.addDevice("desk-dnd", store.KindDesktop, false)
-	h.desk.set(idle.ID, DesktopState{Connected: true})
-	h.desk.set(dnd.ID, DesktopState{Connected: true, DND: true})
+	h.desk.set(idle.ID, DesktopState{Connected: true, PresenceKnown: true})
+	h.desk.set(dnd.ID, DesktopState{Connected: true, PresenceKnown: true, DND: true})
 
 	c := h.ring(StartOptions{})
 	if got := h.desk.sent(idle.ID, "call.ringing"); len(got) != 1 || got[0]["call_id"] != c.ID {
@@ -536,7 +539,7 @@ func TestDNDDesktopNeverRings(t *testing.T) {
 	h := newHarness(t, nil)
 	h.m.st.DeleteDevice(context.Background(), h.dev.ID)
 	dnd := h.addDevice("desk-dnd", store.KindDesktop, false)
-	h.desk.set(dnd.ID, DesktopState{Connected: true, Active: true, DND: true})
+	h.desk.set(dnd.ID, DesktopState{Connected: true, PresenceKnown: true, Active: true, DND: true})
 
 	if _, err := h.m.Start(context.Background(), StartOptions{Source: "mcp"}); err != ErrNoDevice {
 		t.Fatalf("want ErrNoDevice, got %v", err)
@@ -605,7 +608,7 @@ func TestDeclineEndsEverywhere(t *testing.T) {
 	h := newHarness(t, nil)
 	phone2 := h.addDevice("phone2", store.KindAndroid, true)
 	desk := h.addDevice("desk", store.KindDesktop, false)
-	h.desk.set(desk.ID, DesktopState{Connected: true, Active: true})
+	h.desk.set(desk.ID, DesktopState{Connected: true, PresenceKnown: true, Active: true})
 	c := h.ring(StartOptions{})
 
 	if err := c.DeclineBy(h.dev.ID); err != nil {
@@ -640,7 +643,7 @@ func TestCallerHangupCancelsWithCallerHungUp(t *testing.T) {
 	h := newHarness(t, nil)
 	phone2 := h.addDevice("phone2", store.KindAndroid, true)
 	desk := h.addDevice("desk", store.KindDesktop, false)
-	h.desk.set(desk.ID, DesktopState{Connected: true, Active: true})
+	h.desk.set(desk.ID, DesktopState{Connected: true, PresenceKnown: true, Active: true})
 	c := h.ring(StartOptions{})
 
 	c.AdminHangup()
@@ -708,7 +711,7 @@ func TestAttachBySecondDeviceIsRefused(t *testing.T) {
 func TestBusyWinsOverNoDevice(t *testing.T) {
 	h := newHarness(t, nil)
 	desk := h.addDevice("desk", store.KindDesktop, false)
-	h.desk.set(desk.ID, DesktopState{Connected: true, Active: true})
+	h.desk.set(desk.ID, DesktopState{Connected: true, PresenceKnown: true, Active: true})
 	h.ring(StartOptions{Device: desk.ID})
 
 	ctx := context.Background()
@@ -726,7 +729,7 @@ func TestActiveForDeviceOnlyForTargetsAndAnswerer(t *testing.T) {
 	h := newHarness(t, nil)
 	phone2 := h.addDevice("phone2", store.KindAndroid, true)
 	idle := h.addDevice("desk-idle", store.KindDesktop, false)
-	h.desk.set(idle.ID, DesktopState{Connected: true})
+	h.desk.set(idle.ID, DesktopState{Connected: true, PresenceKnown: true})
 	c := h.ring(StartOptions{})
 
 	has := func(id string) bool {
@@ -803,7 +806,7 @@ func TestCancelResentAfterSlowRing(t *testing.T) {
 func TestDesktopBecomingActiveJoinsRinging(t *testing.T) {
 	h := newHarness(t, nil)
 	desk := h.addDevice("desk", store.KindDesktop, false)
-	h.desk.set(desk.ID, DesktopState{Connected: true})
+	h.desk.set(desk.ID, DesktopState{Connected: true, PresenceKnown: true})
 	c := h.ring(StartOptions{})
 	ctx := context.Background()
 
@@ -812,7 +815,7 @@ func TestDesktopBecomingActiveJoinsRinging(t *testing.T) {
 		t.Fatalf("inactive desktop rang: %+v", got)
 	}
 
-	h.desk.set(desk.ID, DesktopState{Connected: true, Active: true})
+	h.desk.set(desk.ID, DesktopState{Connected: true, PresenceKnown: true, Active: true})
 	h.m.DesktopChanged(ctx, desk.ID)
 	rings := h.desk.sent(desk.ID, "call.ringing")
 	if len(rings) != 1 || rings[0]["call_id"] != c.ID || rings[0]["reason"] != c.Reason || rings[0]["expires_at"] == nil {
@@ -830,11 +833,11 @@ func TestDesktopBecomingActiveJoinsRinging(t *testing.T) {
 func TestDesktopReconnectGetsRingingAgain(t *testing.T) {
 	h := newHarness(t, nil)
 	desk := h.addDevice("desk", store.KindDesktop, false)
-	h.desk.set(desk.ID, DesktopState{Connected: true, Active: true})
+	h.desk.set(desk.ID, DesktopState{Connected: true, PresenceKnown: true, Active: true})
 	c := h.ring(StartOptions{})
 
-	h.desk.set(desk.ID, DesktopState{})                              // the connection drops …
-	h.desk.set(desk.ID, DesktopState{Connected: true, Active: true}) // … and comes back
+	h.desk.set(desk.ID, DesktopState{})                                                   // the connection drops …
+	h.desk.set(desk.ID, DesktopState{Connected: true, PresenceKnown: true, Active: true}) // … and comes back
 	h.m.DesktopChanged(context.Background(), desk.ID)
 
 	rings := h.desk.sent(desk.ID, "call.ringing")
@@ -846,25 +849,43 @@ func TestDesktopReconnectGetsRingingAgain(t *testing.T) {
 	}
 }
 
-func TestDesktopChangedWhileActiveDoesNothing(t *testing.T) {
+func TestDesktopChangedWhileActive(t *testing.T) {
 	h := newHarness(t, nil)
 	target := h.addDevice("desk-target", store.KindDesktop, false)
+	answerer := h.addDevice("desk-answerer", store.KindDesktop, false)
 	idle := h.addDevice("desk-idle", store.KindDesktop, false)
-	h.desk.set(target.ID, DesktopState{Connected: true, Active: true})
-	h.desk.set(idle.ID, DesktopState{Connected: true})
+	h.desk.set(target.ID, DesktopState{Connected: true, PresenceKnown: true, Active: true})
+	h.desk.set(answerer.ID, DesktopState{Connected: true, PresenceKnown: true, Active: true})
+	h.desk.set(idle.ID, DesktopState{Connected: true, PresenceKnown: true})
 	c := h.ring(StartOptions{})
-	if err := c.AcceptBy(h.dev.ID); err != nil {
+	if err := c.AcceptBy(answerer.ID); err != nil {
 		t.Fatal(err)
 	}
 	h.waitCancelEvent(target.ID, "answered_elsewhere")
 
-	h.desk.set(idle.ID, DesktopState{Connected: true, Active: true})
+	// The former target reconnected and missed the cancellation: it gets it again.
+	h.desk.set(idle.ID, DesktopState{Connected: true, PresenceKnown: true, Active: true})
 	ctx := context.Background()
 	h.m.DesktopChanged(ctx, target.ID)
+	h.m.DesktopChanged(ctx, answerer.ID)
 	h.m.DesktopChanged(ctx, idle.ID)
+	eventually(t, "second call.cancelled to the former target", func() bool {
+		return len(h.desk.sent(target.ID, "call.cancelled")) == 2
+	})
 	time.Sleep(50 * time.Millisecond)
+	for _, m := range h.desk.sent(target.ID, "call.cancelled") {
+		if m["why"] != "answered_elsewhere" || m["call_id"] != c.ID {
+			t.Fatalf("call.cancelled to the former target: %+v", m)
+		}
+	}
 	if got := h.desk.sent(target.ID, "call.ringing"); len(got) != 1 {
-		t.Fatalf("target desktop: %+v", got)
+		t.Fatalf("former target rang again: %+v", got)
+	}
+	if got := h.desk.sent(answerer.ID, "call.cancelled"); len(got) != 0 {
+		t.Fatalf("answering desktop got call.cancelled: %+v", got)
+	}
+	if got := h.desk.sent(answerer.ID, "call.ringing"); len(got) != 1 {
+		t.Fatalf("answering desktop rang again: %+v", got)
 	}
 	h.desk.mu.Lock()
 	n := len(h.desk.msgs[idle.ID])
@@ -915,10 +936,10 @@ func TestRemovingAnsweringDeviceHangsUp(t *testing.T) {
 func TestDNDTargetGetsNoRingAgain(t *testing.T) {
 	h := newHarness(t, nil)
 	desk := h.addDevice("desk", store.KindDesktop, false)
-	h.desk.set(desk.ID, DesktopState{Connected: true, Active: true})
+	h.desk.set(desk.ID, DesktopState{Connected: true, PresenceKnown: true, Active: true})
 	h.ring(StartOptions{})
 
-	h.desk.set(desk.ID, DesktopState{Connected: true, Active: true, DND: true})
+	h.desk.set(desk.ID, DesktopState{Connected: true, PresenceKnown: true, Active: true, DND: true})
 	h.m.DesktopChanged(context.Background(), desk.ID)
 	if got := h.desk.sent(desk.ID, "call.ringing"); len(got) != 1 {
 		t.Fatalf("call.ringing after DND: %+v", got)
@@ -928,10 +949,10 @@ func TestDNDTargetGetsNoRingAgain(t *testing.T) {
 func TestTargetedCallGainsNoDesktops(t *testing.T) {
 	h := newHarness(t, nil)
 	desk := h.addDevice("desk", store.KindDesktop, false)
-	h.desk.set(desk.ID, DesktopState{Connected: true})
+	h.desk.set(desk.ID, DesktopState{Connected: true, PresenceKnown: true})
 	c := h.ring(StartOptions{Device: h.dev.Name})
 
-	h.desk.set(desk.ID, DesktopState{Connected: true, Active: true})
+	h.desk.set(desk.ID, DesktopState{Connected: true, PresenceKnown: true, Active: true})
 	h.m.DesktopChanged(context.Background(), desk.ID)
 	if got := h.desk.sent(desk.ID, "call.ringing"); len(got) != 0 {
 		t.Fatalf("desktop rang for a targeted call: %+v", got)
@@ -944,15 +965,120 @@ func TestTargetedCallGainsNoDesktops(t *testing.T) {
 func TestDNDDesktopDoesNotJoin(t *testing.T) {
 	h := newHarness(t, nil)
 	desk := h.addDevice("desk", store.KindDesktop, false)
-	h.desk.set(desk.ID, DesktopState{Connected: true})
+	h.desk.set(desk.ID, DesktopState{Connected: true, PresenceKnown: true})
 	c := h.ring(StartOptions{})
 
-	h.desk.set(desk.ID, DesktopState{Connected: true, Active: true, DND: true})
+	h.desk.set(desk.ID, DesktopState{Connected: true, PresenceKnown: true, Active: true, DND: true})
 	h.m.DesktopChanged(context.Background(), desk.ID)
 	if got := h.desk.sent(desk.ID, "call.ringing"); len(got) != 0 {
 		t.Fatalf("DND desktop rang: %+v", got)
 	}
 	if on := c.Snapshot().RingingOn; len(on) != 1 {
 		t.Fatalf("ringing_on %v", on)
+	}
+}
+
+func TestFailedPushTargetStillGetsCancel(t *testing.T) {
+	t.Run("answered elsewhere", func(t *testing.T) {
+		h := newHarness(t, nil)
+		phone2 := h.addDevice("phone2", store.KindAndroid, true)
+		desk := h.addDevice("desk", store.KindDesktop, false)
+		h.desk.set(desk.ID, DesktopState{Connected: true, PresenceKnown: true, Active: true})
+		// The push service reports an error for phone 1, but the message may have arrived anyway.
+		h.pusher.failType = "incoming_call"
+		h.pusher.fail[h.dev.ID] = errors.New("boom")
+		h.desk.down[desk.ID] = true
+
+		c := h.ring(StartOptions{})
+		if on := c.Snapshot().RingingOn; len(on) != 1 || on[0] != "phone2" {
+			t.Fatalf("ringing_on %v", on)
+		}
+		if c.Involves(h.dev.ID) || c.Involves(desk.ID) {
+			t.Fatal("unreached device counts as involved")
+		}
+		if _, ok := h.m.ActiveForDevice(h.dev.ID); ok {
+			t.Fatal("call found for an unreached device")
+		}
+		h.desk.mu.Lock()
+		h.desk.down[desk.ID] = false
+		h.desk.mu.Unlock()
+
+		if err := c.AcceptBy(phone2.ID); err != nil {
+			t.Fatal(err)
+		}
+		h.waitCancelPush(h.dev.ID, "answered_elsewhere")
+		h.waitCancelEvent(desk.ID, "answered_elsewhere")
+		if got := h.pusher.sent(phone2.ID, "cancel_call"); len(got) != 0 {
+			t.Fatalf("answering phone got cancel_call: %+v", got)
+		}
+	})
+	t.Run("all fail", func(t *testing.T) {
+		h := newHarness(t, nil)
+		phone2 := h.addDevice("phone2", store.KindAndroid, true)
+		h.pusher.failType = "incoming_call"
+		h.pusher.fail[h.dev.ID] = errors.New("boom")
+		h.pusher.fail[phone2.ID] = errors.New("bang")
+
+		if _, err := h.m.Start(context.Background(), StartOptions{Source: "mcp"}); err == nil {
+			t.Fatal("want error")
+		}
+		h.waitCancelPush(h.dev.ID, cancelWhy("push_failed"))
+		h.waitCancelPush(phone2.ID, cancelWhy("push_failed"))
+	})
+}
+
+func TestUnreachedDesktopRejoinsRinging(t *testing.T) {
+	h := newHarness(t, nil)
+	desk := h.addDevice("desk", store.KindDesktop, false)
+	h.desk.set(desk.ID, DesktopState{Connected: true, PresenceKnown: true, Active: true})
+	h.desk.down[desk.ID] = true
+	c := h.ring(StartOptions{})
+	if on := c.Snapshot().RingingOn; len(on) != 1 || on[0] != "phone" {
+		t.Fatalf("ringing_on %v", on)
+	}
+
+	h.desk.mu.Lock()
+	h.desk.down[desk.ID] = false
+	h.desk.mu.Unlock()
+	h.m.DesktopChanged(context.Background(), desk.ID)
+	if got := h.desk.sent(desk.ID, "call.ringing"); len(got) != 1 || got[0]["call_id"] != c.ID {
+		t.Fatalf("call.ringing after reconnect: %+v", got)
+	}
+	if err := c.AcceptBy(h.dev.ID); err != nil {
+		t.Fatal(err)
+	}
+	h.waitCancelEvent(desk.ID, "answered_elsewhere") // exactly one: it is no longer counted as unreached
+}
+
+func TestDesktopWithoutPresenceDoesNotRing(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := context.Background()
+	h.m.st.DeleteDevice(ctx, h.dev.ID)
+	active := h.addDevice("desk-active", store.KindDesktop, false)
+	fresh := h.addDevice("desk-fresh", store.KindDesktop, false)
+	h.desk.set(active.ID, DesktopState{Connected: true, PresenceKnown: true, Active: true})
+	// Just connected: its presence (maybe "do not disturb") has not arrived yet.
+	h.desk.set(fresh.ID, DesktopState{Connected: true})
+
+	c := h.ring(StartOptions{})
+	h.m.DesktopChanged(ctx, fresh.ID)
+	if got := h.desk.sent(fresh.ID, "call.ringing"); len(got) != 0 {
+		t.Fatalf("desktop without presence rang: %+v", got)
+	}
+	if on := c.Snapshot().RingingOn; len(on) != 1 || on[0] != "desk-active" {
+		t.Fatalf("ringing_on %v", on)
+	}
+	c.AdminHangup()
+
+	h.desk.set(active.ID, DesktopState{})
+	if _, err := h.m.Start(ctx, StartOptions{Source: "mcp"}); err != ErrNoDevice {
+		t.Fatalf("only a desktop without presence: want ErrNoDevice, got %v", err)
+	}
+	// An explicit hint rings it all the same.
+	if c := h.ring(StartOptions{Device: fresh.ID}); c.TargetID != fresh.ID {
+		t.Fatalf("TargetID %q", c.TargetID)
+	}
+	if got := h.desk.sent(fresh.ID, "call.ringing"); len(got) != 1 {
+		t.Fatalf("hinted desktop: %+v", got)
 	}
 }

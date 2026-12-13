@@ -13,6 +13,7 @@ import (
 
 	"github.com/johannSo/claude-call/internal/call"
 	"github.com/johannSo/claude-call/internal/devicehub"
+	"github.com/johannSo/claude-call/internal/events"
 	"github.com/johannSo/claude-call/internal/store"
 )
 
@@ -308,5 +309,66 @@ func TestEventsFirstMessageNotHello(t *testing.T) {
 	sendEvent(t, conn, map[string]any{"t": "presence", "active": true, "dnd": false})
 	if got := readEvents(conn).closed(t); got != websocket.StatusPolicyViolation {
 		t.Fatalf("close status = %v, want 1008", got)
+	}
+}
+
+// A desktop that is in "do not disturb" must not ring in the moment between hello and its first
+// presence, even for a call that rings on desktops only.
+func TestEventsDNDDesktopNeverRings(t *testing.T) {
+	e := newDeviceEnv(t)
+	e.do("DELETE", "/api/v1/devices/me", nil, http.StatusOK, nil) // no phone
+	_, _, ringing := e.activeDesktop()
+	c := e.startShared()
+	ringing.next(t, "call.ringing")
+
+	tok, _ := e.pairSecond(store.KindDesktop)
+	id := e.deviceID(tok)
+	conn := e.dialEvents(tok, 1)
+	dnd := readEvents(conn)
+	sendEvent(t, conn, map[string]any{"t": "presence", "active": true, "dnd": true})
+	e.waitDesktop(id, func(s call.DesktopState) bool { return s.DND })
+	select {
+	case m := <-dnd.msgs:
+		t.Fatalf("DND desktop got %v", m)
+	case <-time.After(300 * time.Millisecond):
+	}
+	if on := c.Snapshot().RingingOn; len(on) != 1 {
+		t.Fatalf("ringing_on %v", on)
+	}
+}
+
+// waitDevicesEvent waits for a "devices" event on ch.
+func waitDevicesEvent(t *testing.T, ch <-chan events.Event, when string) {
+	t.Helper()
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case ev := <-ch:
+			if ev.Type == "devices" {
+				return
+			}
+		case <-deadline:
+			t.Fatalf("no devices event %s", when)
+		}
+	}
+}
+
+func TestEventsPublishDeviceChanges(t *testing.T) {
+	e := newDeviceEnv(t)
+	tok, _ := e.pairSecond(store.KindDesktop)
+	id := e.deviceID(tok)
+	ch, cancel := e.bus.Subscribe()
+	defer cancel()
+
+	conn := e.dialEvents(tok, 1)
+	readEvents(conn)
+	waitDevicesEvent(t, ch, "on connect")
+	sendEvent(t, conn, map[string]any{"t": "presence", "active": true, "dnd": false})
+	waitDevicesEvent(t, ch, "on presence")
+	e.waitDesktop(id, active)
+	conn.Close(websocket.StatusNormalClosure, "")
+	waitDevicesEvent(t, ch, "on disconnect")
+	if e.hub.State(id).Connected {
+		t.Fatal("still connected")
 	}
 }

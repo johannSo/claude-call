@@ -87,6 +87,7 @@ type Call struct {
 	mu           sync.Mutex
 	status       Status
 	targets      map[string]*store.Device // devices the call rings on, by ID
+	unreached    []*store.Device          // targets whose ring failed; they may ring anyway and get the cancellation
 	answeredBy   *store.Device
 	stopWhy      string // the cancellation the targets got when the call stopped ringing
 	stopOrigin   string // the device that stopped it ringing (got no cancellation), or ""
@@ -221,6 +222,39 @@ func (c *Call) othersLocked(deviceID string) []*store.Device {
 	return out
 }
 
+// toCancelLocked returns the devices that must stop ringing when the call stops ringing because
+// of deviceID: the other targets and the unreached devices. c.mu must be held.
+func (c *Call) toCancelLocked(deviceID string) []*store.Device {
+	out := c.othersLocked(deviceID)
+	for _, d := range c.unreached {
+		if d.ID != deviceID {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// isUnreachedLocked reports whether ringing deviceID failed. c.mu must be held.
+func (c *Call) isUnreachedLocked(deviceID string) bool {
+	for _, d := range c.unreached {
+		if d.ID == deviceID {
+			return true
+		}
+	}
+	return false
+}
+
+// forgetUnreachedLocked drops deviceID from the unreached devices. c.mu must be held.
+func (c *Call) forgetUnreachedLocked(deviceID string) {
+	kept := c.unreached[:0]
+	for _, d := range c.unreached {
+		if d.ID != deviceID {
+			kept = append(kept, d)
+		}
+	}
+	c.unreached = kept
+}
+
 func (c *Call) Status() Status {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -292,7 +326,7 @@ func (c *Call) AcceptBy(deviceID string) error {
 	n := time.Now().UTC()
 	c.answeredAt = &n
 	c.detachedAt = time.Now() // grace period for the audio connection starts now
-	others := c.othersLocked(deviceID)
+	others := c.toCancelLocked(deviceID)
 	close(c.answered)
 	c.mu.Unlock()
 
@@ -365,7 +399,7 @@ func (c *Call) finish(reason, originDeviceID string, onlyRinging bool) bool {
 	}
 	var cancel []*store.Device
 	if c.status == StatusRinging {
-		cancel = c.othersLocked(originDeviceID)
+		cancel = c.toCancelLocked(originDeviceID)
 		c.stopWhy, c.stopOrigin = cancelWhy(reason), originDeviceID
 	}
 	c.status = StatusEnded

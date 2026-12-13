@@ -36,7 +36,8 @@ func New() *Hub {
 }
 
 // Attach registers c for deviceID and closes a previous connection with
-// CloseReplaced. The returned detach removes only this connection.
+// CloseReplaced. The returned detach removes only this connection. The presence of a
+// new connection is unknown until its first SetPresence.
 func (h *Hub) Attach(deviceID string, c Conn) (detach func()) {
 	e := &entry{conn: c, DesktopState: call.DesktopState{Connected: true}}
 	h.mu.Lock()
@@ -59,7 +60,7 @@ func (h *Hub) SetPresence(deviceID string, active, dnd bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if e := h.entries[deviceID]; e != nil {
-		e.Active, e.DND = active, dnd
+		e.PresenceKnown, e.Active, e.DND = true, active, dnd
 	}
 }
 

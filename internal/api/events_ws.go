@@ -114,10 +114,15 @@ func (a *API) handleDeviceEvents(w http.ResponseWriter, r *http.Request, d *stor
 
 	ec := &eventConn{conn: conn, ctx: ctx}
 	detach := a.Hub.Attach(d.ID, ec)
-	defer detach()
+	defer func() {
+		detach()
+		a.Bus.Publish("devices", nil)
+	}()
+	a.Bus.Publish("devices", nil)
 	a.Log.Info("desktop connected", "device", d.Name, "client_version", hello.ClientVersion)
 	defer a.Log.Info("desktop disconnected", "device", d.Name)
-	a.Calls.DesktopChanged(ctx, d.ID)
+	// Calls are not touched before the first presence: until then it is unknown whether the
+	// desktop is in "do not disturb".
 
 	// Notice a dead connection even while nothing is sent.
 	go func() {
@@ -157,8 +162,11 @@ func (a *API) handleDeviceEvents(w http.ResponseWriter, r *http.Request, d *stor
 			continue
 		}
 		if !ec.setPresence(a.Hub, d.ID, msg.Active, msg.DND) {
-			return
+			// Replaced or removed: keep reading until the close handshake ends, so the peer
+			// sees the close code instead of a dropped connection.
+			continue
 		}
+		a.Bus.Publish("devices", nil)
 		a.Calls.DesktopChanged(ctx, d.ID)
 	}
 }

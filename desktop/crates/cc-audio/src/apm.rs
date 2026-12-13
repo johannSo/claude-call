@@ -35,7 +35,8 @@ unsafe extern "C" {
 }
 
 /// WebRTC Audio Processing für ein Gespräch, mono: Echo-Unterdrückung (AEC3),
-/// Rauschunterdrückung (mittel), automatische Lautstärkeregelung (digital) und Hochpass.
+/// Rauschunterdrückung (mittel), automatische Lautstärkeregelung (AGC2, adaptiv digital)
+/// und Hochpass.
 pub struct Apm {
     handle: NonNull<CcApm>,
     delay_ms: c_int,
@@ -71,27 +72,44 @@ impl Apm {
     }
 
     /// Claudes Stimme, bevor sie zum Lautsprecher geht (Referenz für die Echo-Unterdrückung).
-    /// Bleibt bei einem Fehler unverändert.
-    pub fn process_render(&mut self, frame10ms: &mut [f32; BLOCK]) {
+    /// Ein Fehler der APM kommt als `AudioError::Apm` zurück; der Block darf trotzdem
+    /// abgespielt werden.
+    pub fn process_render(&mut self, frame10ms: &mut [f32; BLOCK]) -> Result<(), AudioError> {
         // SAFETY: gültiger Handle, Puffer mit genau `BLOCK` Samples.
-        unsafe {
-            cc_apm_process_reverse_stream(self.handle.as_ptr(), frame10ms.as_mut_ptr(), BLOCK);
-        }
+        let rc = unsafe {
+            cc_apm_process_reverse_stream(self.handle.as_ptr(), frame10ms.as_mut_ptr(), BLOCK)
+        };
+        check("ProcessReverseStream", rc)
     }
 
-    /// Mikrofon, wird an Ort und Stelle bereinigt.
-    pub fn process_capture(&mut self, frame10ms: &mut [f32; BLOCK]) {
+    /// Mikrofon, wird an Ort und Stelle bereinigt. Bei einem Fehler der APM ist der
+    /// Block womöglich unbearbeitet; der Fehler kommt als `AudioError::Apm` zurück.
+    pub fn process_capture(&mut self, frame10ms: &mut [f32; BLOCK]) -> Result<(), AudioError> {
         // SAFETY: gültiger Handle, Puffer mit genau `BLOCK` Samples. Die APM
         // verlangt den Verzögerungshinweis vor jedem `ProcessStream`.
-        unsafe {
-            cc_apm_set_stream_delay_ms(self.handle.as_ptr(), self.delay_ms);
-            cc_apm_process_stream(self.handle.as_ptr(), frame10ms.as_mut_ptr(), BLOCK);
-        }
+        let (delay_rc, rc) = unsafe {
+            let delay_rc = cc_apm_set_stream_delay_ms(self.handle.as_ptr(), self.delay_ms);
+            let rc = cc_apm_process_stream(self.handle.as_ptr(), frame10ms.as_mut_ptr(), BLOCK);
+            (delay_rc, rc)
+        };
+        check("ProcessStream", rc)?;
+        check("set_stream_delay_ms", delay_rc)
     }
 
     /// Hinweis auf die Latenz zwischen Ausgabe und Aufnahme.
     pub fn set_delay_ms(&mut self, ms: i32) {
         self.delay_ms = ms.clamp(0, 500);
+    }
+}
+
+/// `kBadStreamParameterWarning`: nur eine Warnung, die APM hat trotzdem gearbeitet.
+const BAD_STREAM_PARAMETER_WARNING: c_int = -13;
+
+/// Wandelt einen Rückgabewert der APM (0 = gut) in ein `Result`.
+fn check(what: &str, rc: c_int) -> Result<(), AudioError> {
+    match rc {
+        0 | BAD_STREAM_PARAMETER_WARNING => Ok(()),
+        rc => Err(AudioError::Apm(format!("{what}: Fehler {rc}"))),
     }
 }
 
@@ -167,9 +185,9 @@ mod tests {
             .zip(capture.as_chunks::<BLOCK>().0)
         {
             let mut r = *r;
-            apm.process_render(&mut r);
+            apm.process_render(&mut r).unwrap();
             let mut c = *c;
-            apm.process_capture(&mut c);
+            apm.process_capture(&mut c).unwrap();
             out.extend_from_slice(&c);
         }
         out
@@ -219,6 +237,16 @@ mod tests {
         let kept = db(tone_power(&cleaned[SETTLE..], 300.0) / tone_power(&tone[SETTLE..], 300.0));
         eprintln!("300-Hz-Ton nach APM: {kept:.1} dB");
         assert!(kept >= -6.0, "Ton um {kept:.1} dB gedämpft");
+    }
+
+    #[test]
+    fn apm_error_codes_map_to_result() {
+        assert!(check("x", 0).is_ok());
+        assert!(check("x", BAD_STREAM_PARAMETER_WARNING).is_ok());
+        assert_eq!(
+            check("ProcessStream", -8),
+            Err(AudioError::Apm("ProcessStream: Fehler -8".into()))
+        );
     }
 
     #[test]

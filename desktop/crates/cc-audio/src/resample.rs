@@ -47,36 +47,43 @@ impl Resampler {
     }
 
     /// Gibt alle Mono-Samples zurück, die mit der bisherigen Eingabe fertig werden.
-    pub fn process(&mut self, input: &[f32]) -> Vec<f32> {
+    ///
+    /// Scheitert rubato, wird der interne Puffer verworfen (er soll nicht endlos
+    /// wachsen) und der Fehler gemeldet; der nächste Aufruf beginnt frisch.
+    pub fn process(&mut self, input: &[f32]) -> Result<Vec<f32>, AudioError> {
         self.downmix(input);
         let Some(fft) = self.fft.as_mut() else {
-            return std::mem::take(&mut self.pending);
+            return Ok(std::mem::take(&mut self.pending));
         };
         let mut out = Vec::new();
         let mut used = 0;
-        loop {
+        while self.pending.len() - used >= fft.input_frames_next() {
             let need = fft.input_frames_next();
-            if self.pending.len() - used < need {
-                break;
-            }
             let block = &self.pending[used..used + need];
             let out_len = self.out_buf.len();
-            let (Ok(inp), Ok(mut outp)) = (
-                SequentialSlice::new(block, 1, need),
-                SequentialSlice::new_mut(&mut self.out_buf, 1, out_len),
-            ) else {
-                break;
-            };
-            match fft.process_into_buffer(&inp, &mut outp, None) {
+            let step = SequentialSlice::new(block, 1, need)
+                .and_then(|inp| {
+                    SequentialSlice::new_mut(&mut self.out_buf, 1, out_len).map(|outp| (inp, outp))
+                })
+                .map_err(|e| e.to_string())
+                .and_then(|(inp, mut outp)| {
+                    fft.process_into_buffer(&inp, &mut outp, None)
+                        .map_err(|e| e.to_string())
+                });
+            match step {
                 Ok((n_in, n_out)) => {
                     used += n_in;
                     out.extend_from_slice(&self.out_buf[..n_out]);
                 }
-                Err(_) => break,
+                Err(e) => {
+                    self.pending.clear();
+                    self.partial.clear();
+                    return Err(AudioError::Resample(e));
+                }
             }
         }
         self.pending.drain(..used);
-        out
+        Ok(out)
     }
 
     /// Mischt verschachtelte Frames zu Mono und hängt sie an `pending`.
@@ -113,7 +120,7 @@ mod tests {
         let mut i = 0;
         while pos < interleaved.len() {
             let n = (sizes[i % sizes.len()] * channels).min(interleaved.len() - pos);
-            out.extend(r.process(&interleaved[pos..pos + n]));
+            out.extend(r.process(&interleaved[pos..pos + n]).unwrap());
             pos += n;
             i += 1;
         }
@@ -137,7 +144,7 @@ mod tests {
     #[test]
     fn downmix_averages_channels() {
         let mut r = Resampler::new(48_000, 48_000, 2).unwrap();
-        let out = r.process(&[1.0, 0.0, 0.5, 0.5, -1.0, 1.0]);
+        let out = r.process(&[1.0, 0.0, 0.5, 0.5, -1.0, 1.0]).unwrap();
         assert_eq!(out, vec![0.5, 0.5, 0.0]);
     }
 

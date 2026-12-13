@@ -1,0 +1,9 @@
+[package]
+name = "cc-audio"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+opus = "0.3"
+rubato = "5"

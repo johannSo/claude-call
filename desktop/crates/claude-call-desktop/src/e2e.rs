@@ -37,19 +37,17 @@ struct AutoAccept {
     last: Arc<Mutex<Option<Snapshot>>>,
     /// Alle fertigen Zeilen der Mitschrift, auch nach dem Ende des Gesprächs.
     lines: Arc<Mutex<Vec<(String, String)>>>,
+    /// Ein Wechsel zu `state listening` nach dem Gruß des Bots.
     listening_seen: Arc<AtomicBool>,
+    phase: Mutex<Option<Phase>>,
 }
 
 impl UiSink for AutoAccept {
     fn snapshot(&self, s: &Snapshot) {
         if let CallView::InCall {
-            phase: Phase::Listening,
-            ..
-        } = s.call
+            transcript, phase, ..
+        } = &s.call
         {
-            self.listening_seen.store(true, Ordering::SeqCst);
-        }
-        if let CallView::InCall { transcript, .. } = &s.call {
             let finals: Vec<_> = transcript
                 .iter()
                 .filter(|t| t.final_)
@@ -61,6 +59,14 @@ impl UiSink for AutoAccept {
                     println!("Mitschrift {}: {}", l.0, l.1);
                 }
                 *lines = finals;
+            }
+            // Nur ein Wechsel zu „hört zu“ nach dem Gruß zählt; das Gespräch beginnt schon
+            // mit `Listening`.
+            let greeted = lines.iter().any(|(r, _)| r == "assistant");
+            let prev = self.phase.lock().unwrap().replace(*phase);
+            if greeted && *phase == Phase::Listening && prev.is_some_and(|p| p != Phase::Listening)
+            {
+                self.listening_seen.store(true, Ordering::SeqCst);
             }
         }
         *self.last.lock().unwrap() = Some(s.clone());
@@ -225,6 +231,7 @@ async fn e2e_echo_bot() {
         last: Arc::clone(&last),
         lines: Arc::clone(&lines),
         listening_seen: Arc::clone(&listening_seen),
+        phase: Mutex::new(None),
     };
     let mic = StreamInfo {
         rate: MIC_RATE,
@@ -314,6 +321,10 @@ async fn e2e_echo_bot() {
     })
     .await;
     println!("Mitschrift: {:?}", transcript());
+    println!(
+        "state listening nach dem Gruß: {}",
+        listening_seen.load(Ordering::SeqCst)
+    );
     if !understood {
         assert!(
             listening_seen.load(Ordering::SeqCst),

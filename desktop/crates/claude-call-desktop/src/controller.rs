@@ -26,13 +26,21 @@ use tokio::task::JoinHandle;
 use url::Url;
 
 use crate::dbus::ControlSink;
-use crate::secrets::{StoreError, TokenStore, open_store, store_error_text};
+use crate::secrets::{
+    FileStore, SecretServiceStore, StoreError, TokenStore, secret_service_available,
+    store_error_text,
+};
 
 pub const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Takt für `Input::Tick`.
 const TICK: Duration = Duration::from_millis(100);
 /// So oft wird ein gesperrter oder nicht erreichbarer Schlüsselbund erneut gefragt.
 const STORE_RETRY: Duration = Duration::from_secs(30);
+/// So lange wird beim Start auf den Secret Service gewartet, bevor die Token-Datei gilt.
+const SECRET_SERVICE_GIVE_UP: Duration = Duration::from_secs(120);
+/// Höchstens so lange wartet das Beenden auf ein Auflegen per REST.
+const SHUTDOWN_HANGUP: Duration = Duration::from_secs(2);
+const WAIT_KEYRING: &str = "Warte auf Schlüsselbund …";
 /// Opus-Frames zwischen Netz und Pipeline (je 20 ms, also gut 1 s).
 const FRAME_QUEUE: usize = 64;
 
@@ -145,19 +153,100 @@ impl AudioFactory for FakeAudio {
     }
 }
 
+/// Baut aus einem Token die Anbindung an den Server.
+pub type MakeNet = Box<dyn Fn(String) -> Arc<dyn Net> + Send>;
+
 /// Zugangsdaten beim Start.
 pub enum Creds {
     /// Token und Server sind da.
     Ready(Arc<dyn Net>),
     /// Kein Server oder kein Token: „Nicht gekoppelt“.
     Missing,
-    /// Das Token ist (noch) nicht lesbar, etwa weil der Schlüsselbund gesperrt ist.
-    /// Der Controller fragt alle 30 s neu und verbindet, sobald es da ist.
+    /// Das Token ist (noch) nicht lesbar. Der Controller fragt alle 30 s neu und verbindet,
+    /// sobald es da ist.
     Pending {
+        source: PendingSource,
+        make_net: MakeNet,
+    },
+}
+
+/// Warum das Token noch fehlt.
+pub enum PendingSource {
+    /// Der Speicher antwortet, gibt das Token aber nicht her (etwa gesperrt).
+    Locked {
         store: Arc<dyn TokenStore>,
         error: StoreError,
-        make_net: Box<dyn Fn(String) -> Arc<dyn Net> + Send>,
     },
+    /// Der Secret Service antwortet (noch) nicht, etwa direkt nach dem Login. Es gibt
+    /// auch keine Token-Datei. Nach 2 min ohne Antwort gilt die Token-Datei.
+    WaitSecretService(Arc<dyn StoreFactory>),
+}
+
+/// Öffnet die Token-Speicher. Beide Methoden dürfen blockieren.
+pub trait StoreFactory: Send + Sync {
+    /// Der Secret Service, wenn er antwortet.
+    fn secret_service(&self) -> Option<Arc<dyn TokenStore>>;
+    /// Die Token-Datei mit Rechten 0600.
+    fn file(&self) -> Arc<dyn TokenStore>;
+}
+
+/// Die echten Speicher für `server_url`.
+pub struct SystemStores {
+    pub config_dir: PathBuf,
+    pub server_url: String,
+}
+
+impl StoreFactory for SystemStores {
+    fn secret_service(&self) -> Option<Arc<dyn TokenStore>> {
+        secret_service_available()
+            .then(|| Arc::new(SecretServiceStore::new(&self.server_url)) as Arc<dyn TokenStore>)
+    }
+    fn file(&self) -> Arc<dyn TokenStore> {
+        Arc::new(FileStore::new(&self.config_dir))
+    }
+}
+
+/// Entscheidet beim Start, woher das Token kommt. Blockiert (D-Bus, Datei).
+pub fn initial_creds(factory: Arc<dyn StoreFactory>, make_net: MakeNet) -> Creds {
+    if let Some(store) = factory.secret_service() {
+        let first = store.get();
+        return creds_from(store, first, make_net);
+    }
+    let file = factory.file();
+    match file.get() {
+        Ok(Some(token)) => {
+            tracing::warn!("Secret Service nicht erreichbar; das Token kommt aus der Token-Datei");
+            Creds::Ready(make_net(token))
+        }
+        _ => {
+            tracing::info!("Secret Service antwortet noch nicht, neuer Versuch alle 30 s");
+            Creds::Pending {
+                source: PendingSource::WaitSecretService(factory),
+                make_net,
+            }
+        }
+    }
+}
+
+fn creds_from(
+    store: Arc<dyn TokenStore>,
+    first: Result<Option<String>, StoreError>,
+    make_net: MakeNet,
+) -> Creds {
+    match first {
+        Ok(Some(token)) => Creds::Ready(make_net(token)),
+        Ok(None) => {
+            tracing::info!("Kein Token gespeichert: nicht gekoppelt");
+            Creds::Missing
+        }
+        Err(error) => {
+            tracing::warn!("Token nicht lesbar ({error:?}), neuer Versuch alle 30 s");
+            Creds::Pending {
+                source: PendingSource::Locked { store, error },
+                make_net,
+            }
+        }
+    }
 }
 
 /// Einstellungen, die der Controller zur Laufzeit braucht.
@@ -285,6 +374,7 @@ pub fn status_text(s: &Snapshot, store_issue: Option<&str>) -> String {
         ConnState::Outdated => "Client veraltet – bitte aktualisieren".into(),
         ConnState::Removed => "Gerät wurde auf dem Server entfernt".into(),
         ConnState::Replaced => "Von einer anderen Verbindung ersetzt".into(),
+        ConnState::Sleeping => "Ruhezustand".into(),
     }
 }
 
@@ -314,7 +404,12 @@ enum Internal {
         seq: u64,
     },
     Token(Result<Option<String>, StoreError>),
+    /// Ergebnis einer Anfrage an den Secret Service: der Speicher und sein erstes `get`,
+    /// oder `None`, wenn er (noch) nicht antwortet.
+    Probe(Option<(Arc<dyn TokenStore>, TokenResult)>),
 }
+
+type TokenResult = Result<Option<String>, StoreError>;
 
 /// Ein Gespräch mit Audio. `link` und `pipeline` kommen, sobald der WebSocket steht.
 struct AudioSession {
@@ -328,10 +423,18 @@ struct AudioSession {
 
 /// Wartet auf ein lesbares Token.
 struct PendingStore {
-    store: Arc<dyn TokenStore>,
-    make_net: Box<dyn Fn(String) -> Arc<dyn Net> + Send>,
+    kind: PendingKind,
+    make_net: MakeNet,
     retry_at: tokio::time::Instant,
     in_flight: bool,
+}
+
+enum PendingKind {
+    Store(Arc<dyn TokenStore>),
+    Probe {
+        factory: Arc<dyn StoreFactory>,
+        since: tokio::time::Instant,
+    },
 }
 
 pub struct Controller {
@@ -356,6 +459,8 @@ pub struct Controller {
     last_status: String,
     /// Pipelines, die gerade auf einem Blocking-Thread gestoppt werden.
     stopping: Vec<JoinHandle<()>>,
+    /// Laufende Auflegen per REST; beim Beenden wird kurz auf sie gewartet.
+    hangups: Vec<JoinHandle<()>>,
 }
 
 fn now() -> std::time::Instant {
@@ -374,21 +479,31 @@ impl Controller {
         let (machine, net, pending, store_issue) = match creds {
             Creds::Ready(net) => (Machine::new(), Some(net), None, None),
             Creds::Missing => (Machine::unpaired(), None, None, None),
-            Creds::Pending {
-                store,
-                error,
-                make_net,
-            } => (
-                Machine::unpaired(),
-                None,
-                Some(PendingStore {
-                    store,
-                    make_net,
-                    retry_at: tokio::time::Instant::now() + STORE_RETRY,
-                    in_flight: false,
-                }),
-                Some(store_error_text(&error)),
-            ),
+            Creds::Pending { source, make_net } => {
+                let (kind, issue) = match source {
+                    PendingSource::Locked { store, error } => {
+                        (PendingKind::Store(store), store_error_text(&error))
+                    }
+                    PendingSource::WaitSecretService(factory) => (
+                        PendingKind::Probe {
+                            factory,
+                            since: tokio::time::Instant::now(),
+                        },
+                        WAIT_KEYRING.to_string(),
+                    ),
+                };
+                (
+                    Machine::unpaired(),
+                    None,
+                    Some(PendingStore {
+                        kind,
+                        make_net,
+                        retry_at: tokio::time::Instant::now() + STORE_RETRY,
+                        in_flight: false,
+                    }),
+                    Some(issue),
+                )
+            }
         };
         let want_gen = Some(machine.generation());
         Controller {
@@ -411,6 +526,7 @@ impl Controller {
             last_snapshot: None,
             last_status: String::new(),
             stopping: Vec::new(),
+            hangups: Vec::new(),
         }
     }
 
@@ -517,11 +633,35 @@ impl Controller {
             && tokio::time::Instant::now() >= p.retry_at
         {
             p.in_flight = true;
-            let store = Arc::clone(&p.store);
             let tx = self.internal_tx.clone();
-            tokio::task::spawn_blocking(move || {
-                let _ = tx.send(Internal::Token(store.get()));
-            });
+            match &p.kind {
+                PendingKind::Store(store) => {
+                    let store = Arc::clone(store);
+                    tokio::task::spawn_blocking(move || {
+                        let _ = tx.send(Internal::Token(store.get()));
+                    });
+                }
+                PendingKind::Probe { factory, since } => {
+                    let factory = Arc::clone(factory);
+                    let give_up = since.elapsed() >= SECRET_SERVICE_GIVE_UP;
+                    tokio::task::spawn_blocking(move || {
+                        let store = factory.secret_service().or_else(|| {
+                            give_up.then(|| {
+                                tracing::warn!(
+                                    "Secret Service antwortet nicht; das Token liegt in der \
+                                     Token-Datei mit Rechten 0600"
+                                );
+                                factory.file()
+                            })
+                        });
+                        let found = store.map(|s| {
+                            let first = s.get();
+                            (s, first)
+                        });
+                        let _ = tx.send(Internal::Probe(found));
+                    });
+                }
+            }
         }
         if let Some(s) = &mut self.session
             && let Some(p) = &s.pipeline
@@ -611,6 +751,19 @@ impl Controller {
                 }
             }
             Internal::Token(r) => self.token_loaded(r),
+            Internal::Probe(found) => {
+                let Some(p) = &mut self.pending else { return };
+                match found {
+                    Some((store, first)) => {
+                        p.kind = PendingKind::Store(store);
+                        self.token_loaded(first);
+                    }
+                    None => {
+                        p.in_flight = false;
+                        p.retry_at = tokio::time::Instant::now() + STORE_RETRY;
+                    }
+                }
+            }
         }
     }
 
@@ -621,6 +774,7 @@ impl Controller {
             Ok(Some(token)) => {
                 tracing::info!("Token gelesen");
                 self.net = Some((p.make_net)(token));
+                self.machine.set_paired();
                 self.pending = None;
                 self.store_issue = None;
                 if let Some(g) = self.want_gen {
@@ -745,15 +899,16 @@ impl Controller {
         }));
     }
 
-    fn rest_hangup(&self, call_id: String) {
+    fn rest_hangup(&mut self, call_id: String) {
         let Some(net) = &self.net else { return };
         let fut = net.hangup(&call_id);
-        tokio::spawn(async move {
+        self.hangups.retain(|t| !t.is_finished());
+        self.hangups.push(tokio::spawn(async move {
             match fut.await {
                 Ok(()) | Err(NetError::NotFound | NetError::Gone) => {}
                 Err(e) => tracing::warn!("Auflegen von {call_id} per REST: {e}"),
             }
-        });
+        }));
     }
 
     fn start_audio(&mut self, call_id: String) {
@@ -866,6 +1021,14 @@ impl Controller {
         }
         for t in std::mem::take(&mut self.stopping) {
             let _ = t.await;
+        }
+        // Ging das Auflegen nicht über den WebSocket, soll das REST-Auflegen noch ankommen.
+        let hangups = futures_util::future::join_all(std::mem::take(&mut self.hangups));
+        if tokio::time::timeout(SHUTDOWN_HANGUP, hangups)
+            .await
+            .is_err()
+        {
+            tracing::warn!("Auflegen per REST beim Beenden nicht fertig geworden");
         }
     }
 }
@@ -1023,7 +1186,7 @@ pub async fn load_creds(config_dir: PathBuf, server_url: Option<String>) -> Cred
         tracing::info!("Keine Serveradresse in der Konfiguration: nicht gekoppelt");
         return Creds::Missing;
     };
-    let base = match normalize_server_url(&server)
+    let (server, url) = match normalize_server_url(&server)
         .and_then(|s| Url::parse(&s).map(|u| (s, u)).map_err(|e| e.to_string()))
     {
         Ok(b) => b,
@@ -1032,36 +1195,17 @@ pub async fn load_creds(config_dir: PathBuf, server_url: Option<String>) -> Cred
             return Creds::Missing;
         }
     };
-    let (server, url) = base;
-    let opened = tokio::task::spawn_blocking(move || {
-        let (store, _) = open_store(&config_dir, &server);
-        let store: Arc<dyn TokenStore> = Arc::from(store);
-        let first = store.get();
-        (store, first)
-    })
-    .await;
-    let (store, first) = match opened {
-        Ok(v) => v,
+    let factory = Arc::new(SystemStores {
+        config_dir,
+        server_url: server,
+    });
+    let make_net: MakeNet =
+        Box::new(move |token: String| Arc::new(HttpNet::new(url.clone(), token)) as Arc<dyn Net>);
+    match tokio::task::spawn_blocking(move || initial_creds(factory, make_net)).await {
+        Ok(c) => c,
         Err(e) => {
             tracing::error!("Token-Speicher: {e}");
-            return Creds::Missing;
-        }
-    };
-    let make_net =
-        move |token: String| -> Arc<dyn Net> { Arc::new(HttpNet::new(url.clone(), token)) };
-    match first {
-        Ok(Some(token)) => Creds::Ready(make_net(token)),
-        Ok(None) => {
-            tracing::info!("Kein Token gespeichert: nicht gekoppelt");
             Creds::Missing
-        }
-        Err(error) => {
-            tracing::warn!("Token nicht lesbar ({error:?}), neuer Versuch alle 30 s");
-            Creds::Pending {
-                store,
-                error,
-                make_net: Box::new(make_net),
-            }
         }
     }
 }
@@ -1161,6 +1305,8 @@ mod tests {
     struct FakeAudioConn {
         to_client: mpsc::Sender<AudioIn>,
         sent: Arc<Mutex<Vec<String>>>,
+        /// Gibt `connect_audio` frei, wenn `FakeNet::hold_audio` gesetzt ist.
+        release: Option<tokio::sync::oneshot::Sender<()>>,
     }
 
     struct FakeTx(Arc<Mutex<Vec<String>>>);
@@ -1186,7 +1332,11 @@ mod tests {
         accept: Vec<String>,
         decline: Vec<String>,
         hangup: Vec<String>,
+        /// REST-Hangups, die fertig geworden sind.
+        hangup_done: Vec<String>,
         audio: Vec<String>,
+        /// Werte, die `run_events` im Presence-Watch gesehen hat.
+        presence: Vec<(bool, bool)>,
     }
 
     struct FakeNet {
@@ -1194,16 +1344,28 @@ mod tests {
         accept_result: Result<(), NetError>,
         conns: mpsc::UnboundedSender<FakeConn>,
         audios: mpsc::UnboundedSender<FakeAudioConn>,
+        hold_audio: std::sync::atomic::AtomicBool,
+        hangup_delay: Mutex<Duration>,
     }
 
     impl Net for FakeNet {
         fn run_events(
             &self,
-            _presence: watch::Receiver<(bool, bool)>,
+            mut presence: watch::Receiver<(bool, bool)>,
             out: mpsc::Sender<EventsMsg>,
         ) -> BoxFut<()> {
             self.calls.lock().unwrap().events += 1;
             let _ = self.conns.send(FakeConn { out });
+            let calls = Arc::clone(&self.calls);
+            tokio::spawn(async move {
+                loop {
+                    let v = *presence.borrow_and_update();
+                    calls.lock().unwrap().presence.push(v);
+                    if presence.changed().await.is_err() {
+                        return;
+                    }
+                }
+            });
             Box::pin(async {})
         }
         fn accept(&self, call_id: &str) -> BoxFut<Result<(), NetError>> {
@@ -1217,7 +1379,13 @@ mod tests {
         }
         fn hangup(&self, call_id: &str) -> BoxFut<Result<(), NetError>> {
             self.calls.lock().unwrap().hangup.push(call_id.into());
-            Box::pin(async { Ok(()) })
+            let (calls, id) = (Arc::clone(&self.calls), call_id.to_string());
+            let delay = *self.hangup_delay.lock().unwrap();
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                calls.lock().unwrap().hangup_done.push(id);
+                Ok(())
+            })
         }
         fn test_call(&self) -> BoxFut<Result<(), NetError>> {
             Box::pin(async { Ok(()) })
@@ -1226,11 +1394,17 @@ mod tests {
             self.calls.lock().unwrap().audio.push(call_id.into());
             let (to_client, rx) = mpsc::channel(64);
             let sent = Arc::new(Mutex::new(Vec::new()));
+            let (release, gate) = tokio::sync::oneshot::channel();
+            let hold = self.hold_audio.load(std::sync::atomic::Ordering::SeqCst);
             let _ = self.audios.send(FakeAudioConn {
                 to_client,
                 sent: Arc::clone(&sent),
+                release: Some(release),
             });
             Box::pin(async move {
+                if hold {
+                    let _ = gate.await;
+                }
                 Ok(AudioLink {
                     tx: Arc::new(FakeTx(sent)),
                     rx,
@@ -1261,6 +1435,9 @@ mod tests {
         fn notify_missed(&self, call_id: &str, _: &str) {
             self.log.lock().unwrap().push(format!("missed:{call_id}"));
         }
+        fn status(&self, text: &str) {
+            self.log.lock().unwrap().push(format!("status:{text}"));
+        }
     }
 
     struct Rig {
@@ -1271,7 +1448,7 @@ mod tests {
         ui: FakeUi,
         call_dev: FakeBackend,
         ring_dev: FakeBackend,
-        _task: JoinHandle<()>,
+        task: JoinHandle<()>,
     }
 
     fn fake_net(
@@ -1290,6 +1467,8 @@ mod tests {
             accept_result,
             conns: conns_tx,
             audios: audios_tx,
+            hold_audio: false.into(),
+            hangup_delay: Mutex::new(Duration::ZERO),
         });
         (net, calls, conns, audios)
     }
@@ -1325,7 +1504,7 @@ mod tests {
             ui,
             call_dev,
             ring_dev,
-            _task: tokio::spawn(ctl.run()),
+            task: tokio::spawn(ctl.run()),
         }
     }
 
@@ -1363,6 +1542,32 @@ mod tests {
 
         fn logged(&self, what: &str) -> bool {
             self.ui.log.lock().unwrap().iter().any(|l| l == what)
+        }
+
+        /// Verbinden, Klingeln, Annehmen; wartet auf den Audio-WebSocket. Mit `open` auch
+        /// darauf, dass die Pipeline die Geräte geöffnet hat.
+        async fn start_call(&mut self, open: bool) -> (FakeConn, FakeAudioConn) {
+            let conn = self.connected().await;
+            conn.out.send(ringing("c1")).await.unwrap();
+            self.status("Klingelt: Build fertig").await;
+            self.ctl().accept();
+            let audio = tokio::time::timeout(WAIT, self.audios.recv())
+                .await
+                .expect("kein Audio-WebSocket")
+                .unwrap();
+            self.status("Im Gespräch").await;
+            if open {
+                let dev = self.call_dev.clone();
+                until("Geräte offen", || {
+                    dev.is_input_open() && dev.is_output_open()
+                })
+                .await;
+            }
+            (conn, audio)
+        }
+
+        fn hangups(&self) -> Vec<String> {
+            self.calls.lock().unwrap().hangup.clone()
         }
     }
 
@@ -1557,16 +1762,19 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn controller_locked_keyring_retries() {
         let (net, calls, conns, audios) = fake_net(Ok(()));
+        let net: Arc<dyn Net> = net;
         let store = Arc::new(ScriptedStore(Mutex::new(vec![
             Err(StoreError::Locked),
             Ok(Some("tok".into())),
         ])));
         let creds = Creds::Pending {
-            store,
-            error: StoreError::Locked,
+            source: PendingSource::Locked {
+                store,
+                error: StoreError::Locked,
+            },
             make_net: Box::new(move |t| {
                 assert_eq!(t, "tok");
-                net.clone() as Arc<dyn Net>
+                Arc::clone(&net)
             }),
         };
         let mut r = rig_with(creds, calls, conns, audios);
@@ -1577,7 +1785,243 @@ mod tests {
         assert_eq!(*r.ctl().status_watch().borrow(), "Schlüsselbund gesperrt");
         // Zweiter Versuch 30 s später: Token da, es wird verbunden.
         tokio::time::sleep(Duration::from_secs(30)).await;
+        let conn = r.next_conn().await;
+        r.status("Verbinde …").await;
+        // Abbruch vor `Connected`: Backoff, dann der nächste Versuch.
+        conn.out
+            .send(EventsMsg::Closed { stop: None })
+            .await
+            .unwrap();
+        drop(conn);
         r.connected().await;
+        let log = r.ui.log.lock().unwrap().clone();
+        assert!(
+            log.iter().any(|l| l.starts_with("status:Getrennt")),
+            "{log:?}"
+        );
+        assert!(
+            !log.iter().any(|l| l == "status:Nicht gekoppelt"),
+            "{log:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn controller_hangup_before_audio_ready_uses_rest() {
+        let (net, calls, conns, audios) = fake_net(Ok(()));
+        net.hold_audio
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut r = rig_with(Creds::Ready(net), calls, conns, audios);
+        let (_conn, mut audio) = r.start_call(false).await;
+        r.ctl().hangup();
+        until("REST-Hangup", || r.hangups() == ["c1"]).await;
+        r.status("Verbunden").await;
+        // Der WebSocket kommt zu spät und wird verworfen; die Geräte bleiben zu.
+        audio.release.take().unwrap().send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(r.call_dev.input_opens(), 0);
+        assert!(audio.sent.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn controller_unexpected_audio_close_hangs_up_rest() {
+        let mut r = rig(Ok(()));
+        let (_conn, audio) = r.start_call(true).await;
+        audio.to_client.send(AudioIn::Closed).await.unwrap();
+        until("REST-Hangup", || r.hangups() == ["c1"]).await;
+        let dev = r.call_dev.clone();
+        until("Geräte zu", || {
+            !dev.is_input_open() && !dev.is_output_open()
+        })
+        .await;
+        r.status("Verbunden").await;
+    }
+
+    #[tokio::test]
+    async fn controller_bye_stops_pipeline_without_rest() {
+        let mut r = rig(Ok(()));
+        let (_conn, audio) = r.start_call(true).await;
+        audio
+            .to_client
+            .send(AudioIn::Msg(AudioServerMsg::Bye(
+                "assistant_hung_up".into(),
+            )))
+            .await
+            .unwrap();
+        let dev = r.call_dev.clone();
+        until("Geräte zu", || {
+            !dev.is_input_open() && !dev.is_output_open()
+        })
+        .await;
+        r.status("Verbunden").await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(r.hangups().is_empty());
+        assert!(!audio.sent.lock().unwrap().iter().any(|m| m == "hangup"));
+    }
+
+    #[tokio::test]
+    async fn controller_presence_reaches_events() {
+        let mut r = rig(Ok(()));
+        r.connected().await;
+        let calls = Arc::clone(&r.calls);
+        let last = move || calls.lock().unwrap().presence.last().copied();
+        until("aktiv", || last() == Some((true, false))).await;
+        r.inlets.active.send(false).unwrap();
+        until("Leerlauf", || last() == Some((false, false))).await;
+        r.inlets.dnd.send(true).unwrap();
+        until("Nicht stören", || last() == Some((false, true))).await;
+        r.inlets.active.send(true).unwrap();
+        until("wieder aktiv", || last() == Some((true, true))).await;
+    }
+
+    #[tokio::test]
+    async fn controller_sleep_during_call_hangs_up() {
+        let mut r = rig(Ok(()));
+        let (_conn, audio) = r.start_call(true).await;
+        r.inlets.sleep.send(true).await.unwrap();
+        until("hangup über WebSocket", || {
+            audio.sent.lock().unwrap().iter().any(|m| m == "hangup")
+        })
+        .await;
+        let dev = r.call_dev.clone();
+        until("Geräte zu", || {
+            !dev.is_input_open() && !dev.is_output_open()
+        })
+        .await;
+        r.status("Ruhezustand").await;
+        assert!(r.hangups().is_empty());
+        r.inlets.sleep.send(false).await.unwrap();
+        r.connected().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn controller_shutdown_waits_for_rest_hangup() {
+        let (net, calls, conns, audios) = fake_net(Ok(()));
+        net.hold_audio
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        *net.hangup_delay.lock().unwrap() = Duration::from_millis(500);
+        let mut r = rig_with(Creds::Ready(net), calls, conns, audios);
+        let (_conn, _audio) = r.start_call(false).await;
+        r.ctl().send(Command::Quit);
+        let task = r.task;
+        tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
+        assert_eq!(r.calls.lock().unwrap().hangup_done, vec!["c1".to_string()]);
+    }
+
+    /// Secret Service, der erst nach `ready_after` Anfragen antwortet (`usize::MAX`: nie).
+    struct FakeStores {
+        probes: std::sync::atomic::AtomicUsize,
+        ready_after: usize,
+        secret: Arc<dyn TokenStore>,
+        file: Arc<dyn TokenStore>,
+    }
+
+    impl StoreFactory for FakeStores {
+        fn secret_service(&self) -> Option<Arc<dyn TokenStore>> {
+            let n = self
+                .probes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            (n >= self.ready_after).then(|| Arc::clone(&self.secret))
+        }
+        fn file(&self) -> Arc<dyn TokenStore> {
+            Arc::clone(&self.file)
+        }
+    }
+
+    fn token(t: Option<&str>) -> Arc<dyn TokenStore> {
+        Arc::new(ScriptedStore(Mutex::new(vec![Ok(t.map(String::from))])))
+    }
+
+    fn stores(ready_after: usize, secret: Option<&str>, file: Option<&str>) -> Arc<FakeStores> {
+        Arc::new(FakeStores {
+            probes: 0.into(),
+            ready_after,
+            secret: token(secret),
+            file: token(file),
+        })
+    }
+
+    fn make_net_for(net: Arc<FakeNet>) -> MakeNet {
+        Box::new(move |_| Arc::clone(&net) as Arc<dyn Net>)
+    }
+
+    #[test]
+    fn initial_creds_choices() {
+        let net = || make_net_for(fake_net(Ok(())).0);
+        // Secret Service da, Token drin: los.
+        assert!(matches!(
+            initial_creds(stores(1, Some("t"), None), net()),
+            Creds::Ready(_)
+        ));
+        // Secret Service da, kein Token: nicht gekoppelt.
+        assert!(matches!(
+            initial_creds(stores(1, None, None), net()),
+            Creds::Missing
+        ));
+        // Secret Service gesperrt: warten.
+        let locked = Arc::new(FakeStores {
+            probes: 0.into(),
+            ready_after: 1,
+            secret: Arc::new(ScriptedStore(Mutex::new(vec![Err(StoreError::Locked)]))),
+            file: token(None),
+        });
+        assert!(matches!(
+            initial_creds(locked, net()),
+            Creds::Pending {
+                source: PendingSource::Locked { .. },
+                ..
+            }
+        ));
+        // Kein Secret Service, aber eine Token-Datei: die Datei.
+        assert!(matches!(
+            initial_creds(stores(usize::MAX, None, Some("f")), net()),
+            Creds::Ready(_)
+        ));
+        // Kein Secret Service und keine Datei: auf den Schlüsselbund warten.
+        assert!(matches!(
+            initial_creds(stores(usize::MAX, None, None), net()),
+            Creds::Pending {
+                source: PendingSource::WaitSecretService(_),
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn controller_waits_for_secret_service() {
+        let (net, calls, conns, audios) = fake_net(Ok(()));
+        let f = stores(3, Some("tok"), None);
+        let creds = initial_creds(f.clone(), make_net_for(net));
+        let mut r = rig_with(creds, calls, conns, audios);
+        r.status("Warte auf Schlüsselbund …").await;
+        tokio::time::sleep(Duration::from_secs(31)).await;
+        assert!(r.conns.try_recv().is_err());
+        assert_eq!(f.probes.load(std::sync::atomic::Ordering::SeqCst), 2);
+        // Dritte Anfrage nach 60 s: der Secret Service antwortet, das Token ist da.
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        r.connected().await;
+        assert!(!r.logged("status:Nicht gekoppelt"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn controller_secret_service_absent_falls_back_to_file() {
+        let (net, calls, conns, audios) = fake_net(Ok(()));
+        let f = stores(usize::MAX, None, None);
+        let creds = initial_creds(f.clone(), make_net_for(net));
+        let r = rig_with(creds, calls, conns, audios);
+        r.status("Warte auf Schlüsselbund …").await;
+        tokio::time::sleep(Duration::from_secs(100)).await;
+        assert_eq!(
+            *r.ctl().status_watch().borrow(),
+            "Warte auf Schlüsselbund …"
+        );
+        tokio::time::sleep(Duration::from_secs(25)).await;
+        // Nach 2 min gilt die Token-Datei; die ist leer, also nicht gekoppelt.
+        r.status("Nicht gekoppelt").await;
+        let probes = f.probes.load(std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(300)).await;
+        assert_eq!(f.probes.load(std::sync::atomic::Ordering::SeqCst), probes);
+        assert_eq!(r.calls.lock().unwrap().events, 0);
     }
 
     #[test]
@@ -1593,6 +2037,7 @@ mod tests {
         };
         let idle = |c| status_text(&snap(c, CallView::Idle), None);
         assert_eq!(idle(ConnState::Connected), "Verbunden");
+        assert_eq!(idle(ConnState::Sleeping), "Ruhezustand");
         assert_eq!(idle(ConnState::Unpaired), "Nicht gekoppelt");
         assert_eq!(idle(ConnState::Unauthorized), "Nicht gekoppelt");
         assert_eq!(

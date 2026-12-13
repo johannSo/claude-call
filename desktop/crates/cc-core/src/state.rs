@@ -14,6 +14,8 @@ pub const NOTE_HOLD: Duration = Duration::from_secs(2);
 /// So lange muss eine Verbindung stehen, bevor der Backoff wieder bei 1 s beginnt.
 pub const STABLE: Duration = Duration::from_secs(30);
 pub const NOTE_ELSEWHERE: &str = "Auf anderem Gerät angenommen";
+/// Endtext eines Gesprächs, das wegen des Ruhezustands beendet wurde.
+pub const SLEEP_ENDED: &str = "Wegen Ruhezustand beendet";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AcceptOutcome {
@@ -109,6 +111,8 @@ pub enum ConnState {
     Outdated,
     Removed,
     Replaced,
+    /// Der Rechner schläft; die Verbindung ist bewusst getrennt.
+    Sleeping,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -190,6 +194,7 @@ enum Conn {
     Outdated,
     Removed,
     Replaced,
+    Sleeping,
 }
 
 #[derive(Debug)]
@@ -253,6 +258,11 @@ impl Machine {
         }
     }
 
+    /// Das Token ist da: ab jetzt nicht mehr „nicht gekoppelt“, auch während des Verbindens.
+    pub fn set_paired(&mut self) {
+        self.unpaired = false;
+    }
+
     /// Nummer der aktuellen Verbindung (die erste, vom Controller beim Start geöffnete, ist 0).
     pub fn generation(&self) -> u64 {
         self.generation
@@ -283,6 +293,7 @@ impl Machine {
                 Conn::Outdated => ConnState::Outdated,
                 Conn::Removed => ConnState::Removed,
                 Conn::Replaced => ConnState::Replaced,
+                Conn::Sleeping => ConnState::Sleeping,
             }
         };
         let call = match &self.call {
@@ -323,7 +334,7 @@ impl Machine {
         let mut fx = Vec::new();
         match input {
             Input::Connected { generation } => {
-                if generation != self.generation {
+                if generation != self.generation || matches!(self.conn, Conn::Sleeping) {
                     return fx;
                 }
                 self.unpaired = false;
@@ -335,7 +346,7 @@ impl Machine {
                 });
             }
             Input::Disconnected { generation, stop } => {
-                if generation != self.generation {
+                if generation != self.generation || matches!(self.conn, Conn::Sleeping) {
                     return fx;
                 }
                 self.connected_at = None;
@@ -366,6 +377,35 @@ impl Machine {
             }
             Input::Sleep => {
                 self.sleeping = true;
+                self.drop_ringing(&mut fx);
+                match std::mem::replace(&mut self.call, Call::Idle) {
+                    Call::Talking { .. } => {
+                        // Bewusst auflegen: nach dem Aufwachen wäre das Gespräch ohnehin tot.
+                        fx.push(Effect::SendHangup);
+                        fx.push(Effect::StopAudio);
+                        self.call = Call::Ended {
+                            text: SLEEP_ENDED.into(),
+                        };
+                    }
+                    Call::Accepting { call_id, .. } => {
+                        // Kommt die Annahme noch durch, legt `SendHangupRest` auf.
+                        self.abandoned_accept = Some(call_id);
+                        fx.push(Effect::HideOverlay);
+                        self.call = Call::Ended {
+                            text: SLEEP_ENDED.into(),
+                        };
+                    }
+                    other => self.call = other,
+                }
+                // Meldungen der getrennten Verbindung, die noch unterwegs sind, gelten nicht mehr.
+                self.generation += 1;
+                self.connected_at = None;
+                if !matches!(
+                    self.conn,
+                    Conn::Unauthorized | Conn::Outdated | Conn::Removed | Conn::Replaced
+                ) {
+                    self.conn = Conn::Sleeping;
+                }
                 fx.push(Effect::Disconnect);
             }
             Input::Wake => {
@@ -1323,6 +1363,96 @@ mod tests {
     }
 
     #[test]
+    fn sleep_during_call_hangs_up() {
+        let mut h = H::new();
+        h.accept_ok();
+        let old = h.m.generation();
+        let e = h.m.handle(Input::Sleep, h.at(100));
+        assert_eq!(
+            e,
+            vec![Effect::SendHangup, Effect::StopAudio, Effect::Disconnect]
+        );
+        assert!(matches!(h.m.snapshot().call, CallView::Ended { .. }));
+        assert_eq!(h.m.snapshot().conn, ConnState::Sleeping);
+        // Meldungen der abgebrochenen Verbindung zählen nicht mehr.
+        assert_ne!(h.m.generation(), old);
+        let stale = Input::Disconnected {
+            generation: old,
+            stop: None,
+        };
+        assert_eq!(h.m.handle(stale, h.at(110)), vec![]);
+        assert_eq!(
+            h.m.handle(Input::Connected { generation: old }, h.at(111)),
+            vec![]
+        );
+        assert_eq!(h.m.snapshot().conn, ConnState::Sleeping);
+        assert_eq!(h.tick(120_000, 0), vec![]);
+        // Aufwachen verbindet sofort neu.
+        let e = h.m.handle(Input::Wake, h.at(120_100));
+        assert!(matches!(e[..], [Effect::Connect { .. }]), "{e:?}");
+        assert_eq!(h.m.snapshot().conn, ConnState::Connecting);
+    }
+
+    #[test]
+    fn sleep_while_accepting_abandons_accept() {
+        let mut h = H::new();
+        h.ringing(ID, 0);
+        h.m.handle(Input::UserAccept { via_key: false }, h.at(10));
+        let e = h.m.handle(Input::Sleep, h.at(20));
+        assert_eq!(e, vec![Effect::HideOverlay, Effect::Disconnect]);
+        assert!(matches!(h.m.snapshot().call, CallView::Ended { .. }));
+        // Kommt die Annahme doch noch durch, wird per REST aufgelegt, ohne Audio.
+        let e = h.m.handle(res(ID, AcceptOutcome::Ok), h.at(30));
+        assert_eq!(e, vec![Effect::SendHangupRest(ID.into())]);
+    }
+
+    #[test]
+    fn sleep_drops_ringing() {
+        let mut h = H::new();
+        h.ringing(ID, 0);
+        let e = h.m.handle(Input::Sleep, h.at(10));
+        assert_eq!(
+            e,
+            vec![
+                Effect::HideOverlay,
+                Effect::StopRingtone,
+                Effect::Disconnect
+            ]
+        );
+        assert_eq!(h.m.snapshot().call, CallView::Idle);
+    }
+
+    #[test]
+    fn set_paired_ends_unpaired() {
+        let mut m = Machine::unpaired();
+        let t0 = Instant::now();
+        m.handle(
+            Input::Tick {
+                now_utc: Utc::now(),
+            },
+            t0,
+        );
+        assert_eq!(m.snapshot().conn, ConnState::Unpaired);
+        m.set_paired();
+        assert_eq!(m.snapshot().conn, ConnState::Connecting);
+        // Auch nach einem Abbruch und dem nächsten Versuch nicht wieder „nicht gekoppelt“.
+        m.handle(
+            Input::Disconnected {
+                generation: m.generation(),
+                stop: None,
+            },
+            t0,
+        );
+        m.handle(
+            Input::Tick {
+                now_utc: Utc::now(),
+            },
+            t0 + Duration::from_secs(5),
+        );
+        assert_eq!(m.snapshot().conn, ConnState::Connecting);
+    }
+
+    #[test]
     fn late_accept_failure_after_cancel_is_quiet() {
         let mut h = H::new();
         h.ringing(ID, 0);
@@ -1358,9 +1488,10 @@ mod tests {
             h.at(11),
         );
         assert_eq!(h.tick(60_000, 0), vec![], "no reconnect while asleep");
+        // Einschlafen und Aufwachen erhöhen die Generation je einmal.
         assert_eq!(
             h.m.handle(Input::Wake, h.at(61_000)),
-            vec![Effect::Connect { generation: 1 }]
+            vec![Effect::Connect { generation: 2 }]
         );
         assert_eq!(h.m.snapshot().conn, ConnState::Connecting);
         // Der Backoff beginnt nach dem Aufwachen wieder bei 1 s.

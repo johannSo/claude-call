@@ -228,15 +228,29 @@ fn block_on<T: Send>(
     })
 }
 
-/// Nimmt den Secret Service, wenn er erreichbar ist, sonst die Token-Datei (mit Warnung im Log).
-pub fn open_store(config_dir: &Path, server_url: &str) -> (Box<dyn TokenStore>, StoreKind) {
-    let probe = block_on(async {
+fn probe_secret_service() -> Result<(), StoreError> {
+    block_on(async {
         oo7::dbus::Service::new()
             .await
             .map(|_| ())
             .map_err(map_oo7_error)
-    });
-    match probe {
+    })
+}
+
+/// `true`, wenn der Secret Service auf dem Session-Bus antwortet. Blockiert.
+pub fn secret_service_available() -> bool {
+    match probe_secret_service() {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::debug!("Secret Service antwortet nicht: {e:?}");
+            false
+        }
+    }
+}
+
+/// Nimmt den Secret Service, wenn er erreichbar ist, sonst die Token-Datei (mit Warnung im Log).
+pub fn open_store(config_dir: &Path, server_url: &str) -> (Box<dyn TokenStore>, StoreKind) {
+    match probe_secret_service() {
         Ok(()) => (
             Box::new(SecretServiceStore::new(server_url)),
             StoreKind::SecretService,

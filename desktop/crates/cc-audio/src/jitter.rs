@@ -137,11 +137,11 @@ impl JitterBuffer {
 }
 
 impl Default for JitterBuffer {
-    /// 60 ms Vorpuffer, höchstens 80 ms (Spezifikation: 40 bis 80 ms). Der Server schickt
-    /// 120 ms im Voraus; was davon zu Beginn einer Äußerung über 80 ms hinausgeht, verwirft
-    /// der Puffer (die ältesten 40 ms), dafür ist die Verzögerung danach um 40 ms kürzer.
+    /// 60 ms Vorpuffer, höchstens 120 ms. Der Server schickt zu Beginn jeder Äußerung 120 ms
+    /// im Voraus (`playbackLead`); eine kleinere Grenze würde jedes Mal den Satzanfang kappen.
+    /// Nach einem Leerlauf schrumpft der Puffer wieder auf das Ziel.
     fn default() -> Self {
-        Self::new(60, 80)
+        Self::new(60, 120)
     }
 }
 
@@ -218,9 +218,9 @@ mod tests {
         for i in 0..10 {
             jb.push(i, pkt(i));
         }
-        assert_eq!(jb.fill_ms(), 80);
-        // Die sechs ältesten sind weg.
-        for i in 6..10 {
+        assert_eq!(jb.fill_ms(), 120);
+        // Die vier ältesten sind weg.
+        for i in 4..10 {
             assert_eq!(jb.pop(), Popped::Packet(pkt(i)));
         }
         assert_eq!(jb.pop(), Popped::Conceal);
@@ -273,7 +273,7 @@ mod tests {
             jb.push(seq, pkt(seq));
             seq += 1;
         }
-        assert_eq!(jb.fill_ms(), 80);
+        assert_eq!(jb.fill_ms(), 120);
         // Ab jetzt kommt pro Takt genau ein Paket.
         let mut pops = 0;
         while jb.fill_ms() > 60 {
@@ -306,7 +306,7 @@ mod tests {
             jb.push(seq, pkt(seq));
             seq += 1;
         }
-        assert_eq!(jb.fill_ms(), 80);
+        assert_eq!(jb.fill_ms(), 120);
     }
 
     #[test]

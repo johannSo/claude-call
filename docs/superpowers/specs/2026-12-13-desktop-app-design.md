@@ -161,7 +161,7 @@ Gelesen: `internal/call`, `internal/api`, `internal/store`, `internal/push`, `in
 - Codec `opus` in beide Richtungen, 48 kHz mono, 20-ms-Frames, wie Android.
 - Die Echo-Unterdrückung bekommt Claudes Stimme als Referenzsignal, bevor sie zum Lautsprecher geht. Verarbeitung in 10-ms-Blöcken, dazu Rauschunterdrückung und automatische Lautstärkeregelung.
 - `webrtc-audio-processing` wird dynamisch gegen das Arch-Paket gelinkt.
-- Jitter-Buffer mit 40 bis 80 ms (Ziel 60 ms, höchstens 80 ms) und Opus-PLC für verlorene Pakete. Der Server schickt schon 120 ms im Voraus. Was davon am Anfang einer Äußerung über 80 ms hinausgeht, verwirft der Puffer.
+- Jitter-Buffer mit Ziel 60 ms und höchstens 120 ms, dazu Opus-PLC für verlorene Pakete. Die Obergrenze entspricht dem Vorlauf von 120 ms, den der Server zu Beginn jeder Äußerung schickt; eine kleinere Grenze würde jeden Satzanfang kappen. Nach einem Leerlauf schrumpft der Puffer wieder auf das Ziel.
 - Bricht ein Stream ab, etwa weil sich ein Bluetooth-Headset verbindet, öffnet die App ihn mit dem neuen Standardgerät wieder. Das Gespräch läuft weiter.
 - Klingelton über das Standard-Ausgabegerät mit eigener Lautstärke. Ist in der Shell „Nicht stören“ an, meldet der Desktop `presence dnd=true` und klingelt nicht.
 

@@ -136,6 +136,15 @@ bind = SUPER, F12, exec, claude-call mute
 
 KDE Plasma: Systemeinstellungen → Kurzbefehle → „Befehl hinzufügen“, als Befehl z. B. `claude-call accept` eintragen und ein Kürzel zuweisen.
 
+### Abnahme von Hand
+
+Diese Punkte lassen sich nur am echten Gerät ausprobieren. Als Checkliste zum Durchgehen (Testanruf über das Tray-Menü oder in den Einstellungen auslösen):
+
+- [ ] **Echo-Unterdrückung:** Ein Gespräch über die Laptop-Lautsprecher und das Laptop-Mikrofon führen, ohne Kopfhörer. Claude spricht, und Claudes Stimme kommt nicht als eigene Sprache zurück: kein Selbstgespräch, keine abgehackten Sätze. Dann selbst in Claudes Satz hineinsprechen, die Wiedergabe soll abbrechen.
+- [ ] **Ruhezustand:** Laptop in den Ruhezustand schicken, aufwecken und von einem zweiten Gerät aus einen Testanruf auslösen. Der Tray zeigt nach höchstens 5 s wieder „Verbunden“, und der Anruf klingelt am Desktop. Ein vor dem Einschlafen klingelnder Anruf steht danach nicht mehr da.
+- [ ] **Annehmen auf dem Handy:** Einen Anruf auslösen und auf dem Handy annehmen. Das Klingeln am Desktop hört auf, das Overlay zeigt kurz „Auf anderem Gerät angenommen“ und verschwindet dann.
+- [ ] **Dauertest über 24 Stunden:** `desktop/scripts/soak.sh --hours 24` (alle 5 Minuten ein Testanruf, einstellbar mit `--interval SEKUNDEN`). Das Skript startet einen eigenen Server auf einem freien lokalen Port und koppelt einen Headless-Client mit privater Konfiguration, Token-Datei und eigenem D-Bus, ohne Ton. Es fasst weder Schlüsselbund, Konfiguration noch den Produktivserver an. Am Ende steht eine Zusammenfassung („N Runden, N ok, N fehlgeschlagen“), der Exit-Code ist bei jedem Fehlschlag ungleich 0.
+
 ## Entwickeln
 
 Voraussetzungen: Go 1.27, Node 26, `libopus` mit Headern und `pkg-config`.

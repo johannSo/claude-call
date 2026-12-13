@@ -7,3 +7,4 @@
 *.wav
 /web/next-env.d.ts
 *.tsbuildinfo
+/desktop/dist/

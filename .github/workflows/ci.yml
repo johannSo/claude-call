@@ -44,3 +44,29 @@ jobs:
       - name: Android SDK
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-37.0" "build-tools;36.1.0" > /dev/null
       - run: ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest
+
+  desktop:
+    # Ubuntu hat kein webrtc-audio-processing-1 (nur 0.3), deshalb ein Arch-Container.
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    env:
+      CLAUDE_CALL_REQUIRE_DBUS: "1"
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - name: Systempakete
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git rustup pkgconf \
+            opus webrtc-audio-processing-1 alsa-lib dbus wayland libxkbcommon
+      - uses: actions/checkout@v4
+      - name: Rust (aus rust-toolchain.toml)
+        run: |
+          rustup toolchain install --profile minimal --component rustfmt --component clippy "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
+          rustup show active-toolchain
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked

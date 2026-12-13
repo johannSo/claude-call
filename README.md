@@ -61,6 +61,71 @@ claude mcp add --transport http --scope user claude-call http://192.168.1.20:808
 
 Stimme, Spracherkennung, Zeiten im Gespräch, Ruhezeiten und Anruflimit stellst du in der Weboberfläche ein.
 
+## Desktop-App
+
+Die Desktop-App unter [`desktop/`](desktop/) (Rust, Oberfläche mit Rune) klingelt wie das Handy: Bei einem Anruf erscheint oben rechts ein Overlay mit „Annehmen“ und „Ablehnen“, das Gespräch läuft über Laptop-Mikrofon und -Lautsprecher mit Echo-Unterdrückung. Die App lebt im Tray und braucht einen Wayland-Compositor mit Layer-Shell (Hyprland, KDE Plasma, Sway, …).
+
+### Installieren
+
+Arch Linux: das Paket aus `desktop/packaging/PKGBUILD` bauen. Es liegt bewusst bei den anderen Dateien zur Verpackung und nicht unter `packaging/aur/`.
+
+```bash
+cd desktop/packaging
+makepkg -si
+```
+
+Es installiert `claude-call`, die `.desktop`-Datei, das Icon und die User-Unit. Zum Bauen braucht es `rust`, `cargo` und `pkgconf`, zur Laufzeit `opus`, `webrtc-audio-processing-1`, `alsa-lib` und `dbus`.
+
+Andere Distributionen: das AppImage bauen (braucht Rust, `curl`, `strip` und die Entwicklungspakete von `libopus` und `webrtc-audio-processing-1`). Es bringt `libopus` und `libwebrtc-audio-processing-1` mit; glibc, Grafiktreiber, Wayland und D-Bus kommen vom System.
+
+```bash
+desktop/packaging/build-appimage.sh
+desktop/dist/Claude_Call-x86_64.AppImage --help
+```
+
+Das Skript lädt `appimagetool` in einer festen Version nach `~/.cache/claude-call-desktop/` und prüft dessen Prüfsumme.
+
+### Koppeln
+
+In der Weboberfläche unter „Geräte“ einen Kopplungscode erzeugen. Dann in den Einstellungen der App Server-Adresse und Code eintragen, oder ohne Oberfläche:
+
+```bash
+claude-call pair http://192.168.1.20:8080 <code>
+```
+
+Das Token landet im Schlüsselbund (Secret Service), die Einstellungen in `~/.config/claude-call/config.toml`.
+
+### Autostart
+
+```bash
+systemctl --user enable --now claude-call
+```
+
+Die Unit hängt an `graphical-session.target`. Das Log steht im Journal: `journalctl --user -u claude-call -f`. Ohne Oberfläche, nur mit Log, läuft `claude-call --headless`.
+
+### Tastenkürzel und Kommandozeile
+
+Die Befehle sprechen die laufende Instanz über D-Bus an:
+
+| Befehl | |
+|---|---|
+| `claude-call accept` | klingelnden Anruf annehmen |
+| `claude-call decline` | klingelnden Anruf ablehnen |
+| `claude-call hangup` | Gespräch beenden |
+| `claude-call mute` | Stummschaltung umschalten |
+| `claude-call status` | Status ausgeben |
+
+Hyprland (`~/.config/hypr/hyprland.conf`):
+
+```
+bind = SUPER, F9, exec, claude-call accept
+bind = SUPER, F10, exec, claude-call decline
+bind = SUPER, F11, exec, claude-call hangup
+bind = SUPER, F12, exec, claude-call mute
+```
+
+KDE Plasma: Systemeinstellungen → Kurzbefehle → „Befehl hinzufügen“, als Befehl z. B. `claude-call accept` eintragen und ein Kürzel zuweisen.
+
 ## Entwickeln
 
 Voraussetzungen: Go 1.27, Node 26, `libopus` mit Headern und `pkg-config`.

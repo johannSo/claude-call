@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Claude Call
+GenericName=Anrufe von Claude
+Comment=Claude ruft an: Overlay, Gespräch über Mikrofon und Lautsprecher
+Exec=claude-call
+Icon=dev.claudecall.Desktop
+Terminal=false
+Categories=Network;Telephony;
+Keywords=Claude;Anruf;Telefon;
+StartupNotify=false
+X-GNOME-UsesNotifications=true

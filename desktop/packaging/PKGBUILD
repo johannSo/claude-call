@@ -1,0 +1,45 @@
+# Maintainer: johannSo
+pkgname=claude-call-desktop
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Desktop-App für Claude Call: Overlay bei Anrufen, Gespräch über Mikrofon und Lautsprecher'
+arch=(x86_64)
+url='https://github.com/johannSo/claude-call'
+license=('MIT')
+depends=(opus webrtc-audio-processing-1 alsa-lib dbus)
+makedepends=(rust cargo pkgconf)
+options=(!lto)
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$srcdir/claude-call-$pkgver/desktop"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$CARCH-unknown-linux-gnu"
+}
+
+build() {
+  cd "$srcdir/claude-call-$pkgver/desktop"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --release --locked --frozen
+}
+
+check() {
+  cd "$srcdir/claude-call-$pkgver/desktop"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --release --locked --frozen --workspace
+}
+
+package() {
+  cd "$srcdir/claude-call-$pkgver"
+  install -Dm755 desktop/target/release/claude-call "$pkgdir/usr/bin/claude-call"
+  install -Dm644 desktop/packaging/dev.claudecall.Desktop.desktop \
+    "$pkgdir/usr/share/applications/dev.claudecall.Desktop.desktop"
+  install -Dm644 desktop/packaging/icons/hicolor/scalable/apps/dev.claudecall.Desktop.svg \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/dev.claudecall.Desktop.svg"
+  install -Dm644 desktop/packaging/claude-call.service \
+    "$pkgdir/usr/lib/systemd/user/claude-call.service"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

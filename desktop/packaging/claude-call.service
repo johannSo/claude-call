@@ -1,0 +1,14 @@
+[Unit]
+Description=Claude Call Desktop
+Documentation=https://github.com/johannSo/claude-call
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/claude-call
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

@@ -36,7 +36,7 @@ done
 for scene in empty list detail; do
   snap "history-$scene" dark --scene "history-$scene"
 done
-for scene in unpaired paired locked; do
+for scene in unpaired paired locked revoked; do
   snap "settings-$scene" dark --scene "settings-$scene"
 done
 

@@ -434,16 +434,19 @@ fn scene_settings(s: &mut Main, pair: PairState) {
     s.page = Page::Settings;
     s.conn = match pair {
         PairState::Paired { .. } => ConnState::Connected,
+        PairState::Revoked { .. } => ConnState::Unauthorized,
         _ => ConnState::Unpaired,
     };
     s.status = match &pair {
-        PairState::Unpaired => "Nicht gekoppelt".into(),
+        PairState::Unpaired | PairState::Revoked { .. } => "Nicht gekoppelt".into(),
         PairState::Paired { .. } => "Verbunden".into(),
         PairState::Locked { issue, .. } => issue.clone(),
     };
     s.settings.server = rune::TextEdit::new(match &pair {
         PairState::Unpaired => "",
-        PairState::Paired { server } | PairState::Locked { server, .. } => server,
+        PairState::Paired { server }
+        | PairState::Locked { server, .. }
+        | PairState::Revoked { server, .. } => server,
     });
     s.settings.device_name = rune::TextEdit::new("Laptop");
     s.settings.idle_minutes = 2;
@@ -502,6 +505,15 @@ pub const SCENES: &[Scene] = &[
             s,
             PairState::Paired {
                 server: SERVER.into(),
+            },
+        )
+    }),
+    ("settings-revoked", |s| {
+        scene_settings(
+            s,
+            PairState::Revoked {
+                server: SERVER.into(),
+                reason: crate::controller::REVOKED_UNAUTHORIZED.into(),
             },
         )
     }),
@@ -669,7 +681,15 @@ impl UiSink for RuneUi {
 
     fn account(&self, a: &Account) {
         let pair = PairState::from_account(a);
-        self.app.update(move |m, _| m.settings.pair = pair);
+        self.app.update(move |m, _| {
+            // Zum erneuten Koppeln steht die bisherige Serveradresse schon im Feld.
+            if let PairState::Revoked { server, .. } = &pair
+                && m.settings.server.text.trim().is_empty()
+            {
+                m.settings.server = rune::TextEdit::new(server.clone());
+            }
+            m.settings.pair = pair;
+        });
     }
 
     fn reply(&self, r: Reply) {

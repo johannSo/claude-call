@@ -491,3 +491,37 @@ fn tray_uses_state_pixmaps_without_icon_name() {
     let spec = format!("{:?}", super::tray_spec());
     assert!(spec.contains("icon_name: \"\""), "{spec}");
 }
+
+/// Nach 401 oder 4003: „Nicht gekoppelt“ mit Hinweis und den Feldern zum Koppeln, kein
+/// „Entkoppeln“.
+#[test]
+fn settings_revoked_shows_pair_fields() {
+    use super::settings::PairState;
+    let (mut rt, log) = main_runtime(|m| {
+        m.page = Page::Settings;
+        m.settings.pair = PairState::from_account(&crate::controller::Account::Revoked {
+            server: "https://call.example.org".into(),
+            reason: crate::controller::REVOKED_REMOVED.into(),
+        });
+        m.settings.server = rune::TextEdit::new("https://call.example.org");
+        m.settings.code = rune::TextEdit::new("NEU123");
+    });
+    let els = rt.elements();
+    assert_eq!(text_of(&els, "pair-status"), "Nicht gekoppelt");
+    assert!(
+        text_of(&els, "pair-help").starts_with("Das Gerät wurde auf dem Server entfernt."),
+        "{}",
+        text_of(&els, "pair-help")
+    );
+    assert!(by_key(&els, "server").is_some());
+    assert!(by_key(&els, "code").is_some());
+    assert!(by_key(&els, "unpair").is_none());
+    rt.click("pair");
+    assert_eq!(
+        log.lock().unwrap().as_slice(),
+        [Command::Pair {
+            server_url: "https://call.example.org".into(),
+            code: "NEU123".into()
+        }]
+    );
+}

@@ -15,8 +15,18 @@ use crate::controller::{Account, Command, EMPTY_DEVICE_NAME, UserSettings};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PairState {
     Unpaired,
-    Paired { server: String },
-    Locked { server: String, issue: String },
+    Paired {
+        server: String,
+    },
+    Locked {
+        server: String,
+        issue: String,
+    },
+    /// Vom Server abgewiesen (401) oder entfernt (4003): wie `Unpaired`, mit Hinweis.
+    Revoked {
+        server: String,
+        reason: String,
+    },
 }
 
 impl PairState {
@@ -29,6 +39,10 @@ impl PairState {
             Account::Blocked { server, issue } => PairState::Locked {
                 server: server.clone(),
                 issue: issue.clone(),
+            },
+            Account::Revoked { server, reason } => PairState::Revoked {
+                server: server.clone(),
+                reason: reason.clone(),
             },
         }
     }
@@ -206,11 +220,38 @@ fn field(p: &Palette, key: &str, label: &str, edit: &TextEdit, hint: &str, lens:
 fn pair_card(f: &SettingsForm, p: &Palette) -> El {
     let c = card(p, "pair-card").gap(space::S3);
     match &f.pair {
-        PairState::Unpaired => {
+        PairState::Unpaired | PairState::Revoked { .. } => {
             let pair_btn = if f.pairing {
                 button_disabled(p, "pair", "Kopple …")
             } else {
                 button(p, "pair", "Koppeln", Tone::Primary, |s: &mut Main, _| start_pair(s))
+            };
+            let c = match &f.pair {
+                PairState::Revoked { reason, .. } => c
+                    .child(
+                        row()
+                            .key("pair-state")
+                            .center_y()
+                            .gap(space::S2)
+                            .child(dot(p.red, 8.0))
+                            .child(
+                                text("Nicht gekoppelt")
+                                    .key("pair-status")
+                                    .font(font::TITLE)
+                                    .color(p.text),
+                            ),
+                    )
+                    .child(
+                        text(format!(
+                            "{reason} Erzeuge in der Weboberfläche unter „Geräte“ einen neuen Kopplungscode und kopple erneut."
+                        ))
+                        .key("pair-help")
+                        .font(font::BODY)
+                        .color(p.text2)
+                        .w_full()
+                        .wrap(),
+                    ),
+                _ => c,
             };
             c.child(field(
                 p,

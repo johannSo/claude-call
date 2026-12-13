@@ -103,7 +103,16 @@ pub enum Account {
         server: String,
         issue: String,
     },
+    /// Der Server hat das Token abgewiesen (401) oder das Gerät entfernt (4003): nicht mehr
+    /// gekoppelt, neu koppeln nötig. `reason` sagt, was passiert ist.
+    Revoked {
+        server: String,
+        reason: String,
+    },
 }
+
+pub const REVOKED_UNAUTHORIZED: &str = "Der Server kennt dieses Gerät nicht mehr.";
+pub const REVOKED_REMOVED: &str = "Das Gerät wurde auf dem Server entfernt.";
 
 /// Antworten auf Befehle der Oberfläche.
 #[derive(Debug, Clone, PartialEq)]
@@ -946,7 +955,17 @@ impl Controller {
     fn account(&self) -> Account {
         let server = self.settings.server_url.clone().unwrap_or_default();
         match (&self.net, &self.store_issue) {
-            (Some(_), _) => Account::Paired { server },
+            (Some(_), _) => match self.machine.snapshot().conn {
+                ConnState::Unauthorized => Account::Revoked {
+                    server,
+                    reason: REVOKED_UNAUTHORIZED.into(),
+                },
+                ConnState::Removed => Account::Revoked {
+                    server,
+                    reason: REVOKED_REMOVED.into(),
+                },
+                _ => Account::Paired { server },
+            },
             (None, Some(issue)) => Account::Blocked {
                 server,
                 issue: issue.clone(),
@@ -2189,6 +2208,40 @@ mod tests {
         assert!(r.conns.try_recv().is_err());
         assert_eq!(r.calls.lock().unwrap().events, 1);
         r.status("Nicht gekoppelt").await;
+    }
+
+    fn last_account(r: &Rig) -> String {
+        r.ui.log
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|l| l.starts_with("account:"))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Nach 401 oder 4003 zeigen die Einstellungen nicht mehr „gekoppelt“, sondern wieder die
+    /// Felder zum Koppeln.
+    #[tokio::test(start_paused = true)]
+    async fn controller_unauthorized_or_removed_is_not_paired() {
+        let removed = EventsMsg::Closed {
+            stop: Some(cc_core::protocol::StopReason::Removed),
+        };
+        for msg in [EventsMsg::Unauthorized, removed] {
+            let mut r = rig(Ok(()));
+            let conn = r.connected().await;
+            let a = last_account(&r);
+            assert!(a.starts_with("account:Paired"), "{a}");
+            conn.out.send(msg).await.unwrap();
+            until("Konto nicht mehr gekoppelt", || {
+                !last_account(&r).starts_with("account:Paired")
+            })
+            .await;
+            let a = last_account(&r);
+            assert!(a.starts_with("account:Revoked"), "{a}");
+            assert!(a.contains("http://srv"), "{a}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

@@ -17,7 +17,7 @@ checkdepends=(dbus)
 options=(!lto)
 # Ein gemeinsames Release-Tag `v*` für Server, Android- und Desktop-App.
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('c148923526c9f0acee23343a898b88ded696c857b35858f161bd55ffec25670e')
 
 prepare() {
   cd "$srcdir/claude-call-$pkgver/desktop"

@@ -18,6 +18,8 @@ pub enum EventsMsg {
 
 /// Der Server pingt alle 20 s; kommt länger nichts an, gilt die Verbindung als tot.
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// So lange darf das Senden einer Presence dauern; danach gilt die Verbindung als getrennt.
+const PRESENCE_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Hält eine Verbindung und kehrt danach zurück; das Neuverbinden steuert der Aufrufer.
 pub async fn run_events(
@@ -64,6 +66,23 @@ pub async fn run_events(
         return;
     }
 
+    if let Some(stop) = pump(&mut ws, &mut presence_rx, &out).await {
+        let _ = out.send(closed(stop)).await;
+    }
+}
+
+/// Liest Events und schickt Presence, bis die Verbindung endet. `Some(stop)`: getrennt (mit
+/// Grund aus dem Close-Code); `None`: der Aufrufer ist weg, nichts mehr melden.
+async fn pump<S, E1, E2>(
+    ws: &mut S,
+    presence_rx: &mut watch::Receiver<(bool, bool)>,
+    out: &mpsc::Sender<EventsMsg>,
+) -> Option<Option<StopReason>>
+where
+    S: futures_util::Sink<Message, Error = E1>
+        + futures_util::Stream<Item = Result<Message, E2>>
+        + Unpin,
+{
     // Die Frist läuft ab dem letzten empfangenen Frame, Presence-Sendungen setzen sie nicht zurück.
     let mut deadline = tokio::time::Instant::now() + READ_TIMEOUT;
     let stop = loop {
@@ -71,11 +90,14 @@ pub async fn run_events(
             changed = presence_rx.changed() => {
                 if changed.is_err() {
                     // Der Aufrufer hat den Sender verworfen: sauber schließen.
-                    let _ = ws.close(None).await;
-                    return;
+                    let _ = tokio::time::timeout(PRESENCE_SEND_TIMEOUT, ws.close()).await;
+                    return None;
                 }
                 let (active, dnd) = *presence_rx.borrow_and_update();
-                if ws.send(Message::text(presence(active, dnd))).await.is_err() {
+                // Liest die Gegenseite nicht mehr, hinge das Senden sonst für immer, und mit
+                // ihm das Lesen der Events.
+                let send = ws.send(Message::text(presence(active, dnd)));
+                if !matches!(tokio::time::timeout(PRESENCE_SEND_TIMEOUT, send).await, Ok(Ok(()))) {
                     break None;
                 }
             }
@@ -85,7 +107,7 @@ pub async fn run_events(
                     Ok(Some(Ok(Message::Text(text)))) => {
                         let ev = ServerEvent::parse(&text);
                         if ev != ServerEvent::Unknown && out.send(EventsMsg::Event(ev)).await.is_err() {
-                            return;
+                            return None;
                         }
                     }
                     Ok(Some(Ok(Message::Close(frame)))) => {
@@ -101,5 +123,62 @@ pub async fn run_events(
             }
         }
     };
-    let _ = out.send(closed(stop)).await;
+    Some(stop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    /// Ein WebSocket, dessen Gegenseite nichts mehr liest: Senden hängt, Lesen auch.
+    struct Stuck;
+
+    impl futures_util::Sink<Message> for Stuck {
+        type Error = ();
+        fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), ()>> {
+            Poll::Pending
+        }
+        fn start_send(self: Pin<&mut Self>, _: Message) -> Result<(), ()> {
+            Ok(())
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), ()>> {
+            Poll::Pending
+        }
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), ()>> {
+            Poll::Pending
+        }
+    }
+
+    impl futures_util::Stream for Stuck {
+        type Item = Result<Message, ()>;
+        fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Pending
+        }
+    }
+
+    /// Hängt das Senden der Presence, gilt die Verbindung nach 10 s als getrennt (statt das
+    /// Lesen und damit `call.ringing` für immer zu blockieren).
+    #[tokio::test(start_paused = true)]
+    async fn stuck_presence_send_closes_after_10s() {
+        let (tx, mut rx) = watch::channel((true, false));
+        rx.borrow_and_update();
+        let (out, _out_rx) = mpsc::channel(4);
+        let mut ws = Stuck;
+        let t0 = tokio::time::Instant::now();
+        let pumped = tokio::spawn(async move { pump(&mut ws, &mut rx, &out).await });
+        tokio::task::yield_now().await;
+        tx.send((false, false)).unwrap();
+        let r = tokio::time::timeout(Duration::from_secs(30), pumped)
+            .await
+            .expect("Senden hängt ohne Zeitlimit")
+            .unwrap();
+        assert_eq!(r, Some(None));
+        let waited = t0.elapsed();
+        assert!(
+            waited >= PRESENCE_SEND_TIMEOUT && waited < Duration::from_secs(11),
+            "{waited:?}"
+        );
+    }
 }

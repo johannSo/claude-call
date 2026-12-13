@@ -54,7 +54,7 @@ impl From<reqwest::Error> for NetError {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 pub struct Registered {
     pub device_id: String,
     pub device_token: String,
@@ -71,11 +71,34 @@ pub struct Device {
     pub kind: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Rest {
     pub base: Url,
     pub token: Option<String>,
     client: reqwest::Client,
+}
+
+/// Steht für ein Token in `Debug`-Ausgaben (Logs, Panics).
+const HIDDEN: &str = "<verborgen>";
+
+impl std::fmt::Debug for Rest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Rest")
+            .field("base", &self.base.as_str())
+            .field("token", &self.token.as_ref().map(|_| HIDDEN))
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for Registered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Registered")
+            .field("device_id", &self.device_id)
+            .field("device_token", &HIDDEN)
+            .field("name", &self.name)
+            .field("server_url", &self.server_url)
+            .finish()
+    }
 }
 
 #[derive(Deserialize)]
@@ -208,5 +231,40 @@ impl Rest {
     pub async fn call(&self, id: &str) -> Result<CallDetail, NetError> {
         let path = format!("/api/v1/devices/me/calls/{id}");
         Ok(self.send(Method::GET, &path, None).await?.json().await?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rest_debug_hides_token() {
+        let rest = Rest::new(
+            Url::parse("https://call.example.org").unwrap(),
+            Some("geheimes-token-123".into()),
+        );
+        let text = format!("{rest:?}");
+        assert!(!text.contains("geheimes-token-123"), "{text}");
+        assert!(text.contains("call.example.org"), "{text}");
+        assert!(text.contains("<verborgen>"), "{text}");
+        let none = format!(
+            "{:?}",
+            Rest::new(Url::parse("https://x.example").unwrap(), None)
+        );
+        assert!(none.contains("None"), "{none}");
+    }
+
+    #[test]
+    fn registered_debug_hides_token() {
+        let reg = Registered {
+            device_id: "d1".into(),
+            device_token: "geheimes-token-123".into(),
+            name: "Laptop".into(),
+            server_url: String::new(),
+        };
+        let text = format!("{reg:?}");
+        assert!(!text.contains("geheimes-token-123"), "{text}");
+        assert!(text.contains("d1"), "{text}");
     }
 }

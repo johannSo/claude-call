@@ -224,6 +224,16 @@ Gelesen: `internal/call`, `internal/api`, `internal/store`, `internal/push`, `in
 - **Paket:** Das PKGBUILD baut aus dem Quellcode und liegt im Repo unter `packaging/aur/`. So linkt die App gegen das `webrtc-audio-processing` des Zielsystems, und `release.yml` braucht keinen Arch-Container. Ins AUR hochladen ist ein eigener Schritt von Hand.
 - **„Nicht stören“:** Woher der Zustand kommt (Quickshell, D-Bus oder Datei), klärt der Rune-Test in Schritt 1. „Nicht stören“ hat immer Vorrang, auch wenn kein Handy gekoppelt ist. Lässt sich der Zustand nicht lesen, entfällt die Funktion vorerst.
 
+## Vereinbarungen aus Schritt 2 für den Desktop-Client
+
+So verhält sich der Server seit Schritt 2. Der Desktop-Client muss dazu passen:
+
+- **Erst `presence`, dann Klingeln.** Direkt nach `hello` schickt der Client `presence`. Solange der Server keine Aktivitätsmeldung hat, klingelt der Desktop nicht, außer bei einem Anruf, der ausdrücklich an dieses Gerät geht (Testanruf, MCP-Parameter `device`). Ein solcher Anruf klingelt auch bei „Nicht stören“.
+- **Doppelte Events sind normal.** Der Server schickt `call.ringing` bei jeder Aktivitätsmeldung erneut, solange es klingelt, und `call.cancelled` erneut an frühere Ziele eines laufenden Anrufs. Der Client gleicht beides über `call_id` ab und ignoriert `call.cancelled` für Anrufe, die bei ihm nicht klingeln.
+- **Neu verbinden heißt neu lernen.** Bei jeder neuen Verbindung verwirft der Client seinen lokalen Klingelzustand. Klingelt der Anruf noch, schickt der Server `call.ringing` erneut. Ein Anruf, der während der Trennung zu Ende ging, wird nicht nachgemeldet, deshalb gilt `expires_at` immer.
+- **Close-Codes:** `4000` heißt, eine andere Verbindung mit demselben Token hat übernommen; nicht neu verbinden. `4001` heißt, die Protokollversion ist unbekannt. `4003` heißt, das Gerät wurde entfernt; „Nicht gekoppelt“ zeigen. `1008` heißt, `hello` fehlte. Bei `401` nicht neu verbinden.
+- **Annehmen** mit `POST …/calls/{id}/accept`. `409` heißt „Auf anderem Gerät angenommen“, `404`/`410` heißt, der Anruf ist vorbei. Den Audio-Socket erst nach `200` öffnen. Er antwortet genauso mit `409`/`410`.
+
 ## Offen für den Bau
 
 - Ob das Overlay den Tastaturfokus sofort beim Erscheinen nimmt oder erst nach einem Klick. Sofort heißt: Ein Enter, das du gerade tippst, nimmt den Anruf an. Der Rune-Test in Schritt 1 klärt, was möglich ist. Wenn beides geht: Fokus sofort, aber Enter erst ab 500 ms nach dem Erscheinen annehmen.

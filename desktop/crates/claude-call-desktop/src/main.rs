@@ -116,18 +116,20 @@ struct Parts {
     ports: Ports,
 }
 
-/// D-Bus-Namen holen oder an die laufende Instanz weiterleiten, Konfiguration und Token laden.
+/// D-Bus-Namen holen (oder die laufende Instanz nach vorn holen), Konfiguration und Token
+/// laden. CLI-Befehle gehen direkt an die laufende Instanz.
 /// `Err` mit dem Exit-Code, wenn nichts weiter zu tun ist.
 async fn prepare(args: Cli) -> Result<Parts, ExitCode> {
-    let remote = match args.command {
+    match args.command {
         Some(Command::Pair { server_url, code }) => return Err(pair(&server_url, &code).await),
         Some(Command::Render { .. }) => return Err(ExitCode::FAILURE),
-        Some(Command::Remote(c)) => Some(c),
-        None => None,
-    };
+        // Befehle an die laufende Instanz fordern den D-Bus-Namen nie an.
+        Some(Command::Remote(c)) => return Err(remote(c).await),
+        None => {}
+    }
 
     let (inlets, ports) = controller::channels();
-    let conn = match dbus::claim_or_forward(remote, inlets.control.clone()).await {
+    let conn = match dbus::claim_or_forward(inlets.control.clone()).await {
         Ok(Claim::Forwarded(reply)) => {
             println!("{reply}");
             return Err(ExitCode::SUCCESS);
@@ -142,11 +144,6 @@ async fn prepare(args: Cli) -> Result<Parts, ExitCode> {
             return Err(ExitCode::FAILURE);
         }
     };
-    if remote.is_some() {
-        eprintln!("Claude Call läuft nicht.");
-        return Err(ExitCode::FAILURE);
-    }
-
     let config = match Config::load(&config::default_path()) {
         Ok(c) => c,
         Err(e) => {
@@ -162,6 +159,20 @@ async fn prepare(args: Cli) -> Result<Parts, ExitCode> {
         inlets,
         ports,
     })
+}
+
+/// `claude-call status|accept|…`: Befehl an die laufende Instanz, Antwort ausgeben.
+async fn remote(cmd: cli::CliCommand) -> ExitCode {
+    match dbus::remote(cmd).await {
+        Ok(reply) => {
+            println!("{reply}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// `CLAUDE_CALL_FAKE_AUDIO=1`: keine echten Geräte (für Rauchtests ohne Lautsprecher).

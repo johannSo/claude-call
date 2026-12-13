@@ -119,15 +119,6 @@ log "Gekoppelt, Token in $TOKEN_FILE"
 CLIENT_PID=$!
 PIDS+=("$CLIENT_PID")
 
-# Nicht `claude-call status` fragen, bevor der Client den Busnamen hat: ein Befehl ohne laufende
-# Instanz würde den Namen selbst belegen, und der Headless-Client bekäme `NameTaken`.
-for _ in $(seq 150); do
-  dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus \
-    org.freedesktop.DBus.NameHasOwner string:dev.claudecall.Desktop 2>/dev/null | grep -q 'boolean true' && break
-  kill -0 "$CLIENT_PID" 2>/dev/null || break
-  sleep 0.2
-done
-
 status() { "$CLIENT" status 2>/dev/null || true; }
 wait_status() { # Muster, Sekunden
   local i s
@@ -139,6 +130,8 @@ wait_status() { # Muster, Sekunden
   done
   return 1
 }
+# Bis der Client den Busnamen hat, meldet `status` „Claude Call läuft nicht.“ (ohne den Namen
+# selbst zu belegen); das Warten auf „Verbunden“ deckt also auch den Start ab.
 wait_status '^Verbunden$' 30 || { echo "Client verbindet sich nicht (Status: $(status))" >&2; tail -n 30 "$TMP/client.log" >&2; exit 1; }
 sleep 1 # Presence ankommen lassen
 log "Client verbunden"

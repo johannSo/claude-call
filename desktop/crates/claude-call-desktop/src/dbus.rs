@@ -51,21 +51,15 @@ impl Desktop1 {
     }
 }
 
-/// Fordert den Namen auf dem Session-Bus an. Ist er belegt, geht der Befehl an die laufende
-/// Instanz (ohne Befehl `Show()`), und die Antwort kommt als `Forwarded` zurück.
-pub async fn claim_or_forward(
-    cmd: Option<CliCommand>,
-    sink: Arc<dyn ControlSink>,
-) -> zbus::Result<Claim> {
-    claim_or_forward_on(zbus::connection::Builder::session, cmd, sink).await
+/// Nur für den Start der App: fordert den Namen auf dem Session-Bus an. Ist er belegt, holt
+/// `Show()` das Fenster der laufenden Instanz nach vorn (`Forwarded`). CLI-Befehle gehen über
+/// [`remote`] und fordern den Namen nie an.
+pub async fn claim_or_forward(sink: Arc<dyn ControlSink>) -> zbus::Result<Claim> {
+    claim_or_forward_on(zbus::connection::Builder::session, sink).await
 }
 
 /// Wie [`claim_or_forward`], aber mit frei wählbarem Bus (für Tests).
-pub async fn claim_or_forward_on<F>(
-    bus: F,
-    cmd: Option<CliCommand>,
-    sink: Arc<dyn ControlSink>,
-) -> zbus::Result<Claim>
+pub async fn claim_or_forward_on<F>(bus: F, sink: Arc<dyn ControlSink>) -> zbus::Result<Claim>
 where
     F: Fn() -> zbus::Result<zbus::connection::Builder<'static>>,
 {
@@ -83,7 +77,7 @@ where
         Ok(conn) => Ok(Claim::Primary(conn)),
         Err(zbus::Error::NameTaken) => {
             let conn = bus()?.build().await?;
-            let reply = tokio::time::timeout(FORWARD_TIMEOUT, forward(&conn, cmd))
+            let reply = tokio::time::timeout(FORWARD_TIMEOUT, call(&conn, method_of(None)))
                 .await
                 .map_err(|_| zbus::Error::Failure("Laufende Instanz antwortet nicht".into()))??;
             Ok(Claim::Forwarded(reply))
@@ -92,20 +86,81 @@ where
     }
 }
 
-async fn forward(conn: &Connection, cmd: Option<CliCommand>) -> zbus::Result<String> {
-    let proxy = zbus::Proxy::new(conn, BUS_NAME, OBJECT_PATH, INTERFACE).await?;
-    let method = match cmd {
+/// Fehler eines CLI-Befehls an die laufende Instanz.
+#[derive(Debug)]
+pub enum RemoteError {
+    /// Keine Instanz hält den Namen.
+    NotRunning,
+    /// Die Instanz antwortet nicht in [`FORWARD_TIMEOUT`].
+    Timeout,
+    Bus(zbus::Error),
+}
+
+impl std::fmt::Display for RemoteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RemoteError::NotRunning => write!(f, "Claude Call läuft nicht."),
+            RemoteError::Timeout => write!(f, "Laufende Instanz antwortet nicht"),
+            RemoteError::Bus(e) => write!(f, "D-Bus-Fehler: {e}"),
+        }
+    }
+}
+
+/// Schickt `cmd` an die laufende Instanz und gibt ihre Antwort zurück (bei `status` den Status,
+/// sonst „ok“).
+pub async fn remote(cmd: CliCommand) -> Result<String, RemoteError> {
+    remote_on(zbus::connection::Builder::session, cmd).await
+}
+
+/// Wie [`remote`], aber mit frei wählbarem Bus (für Tests).
+pub async fn remote_on<F>(bus: F, cmd: CliCommand) -> Result<String, RemoteError>
+where
+    F: Fn() -> zbus::Result<zbus::connection::Builder<'static>>,
+{
+    // Nur eine einfache Verbindung: ein Befehl fordert den Namen nie an.
+    let conn = bus()
+        .map_err(RemoteError::Bus)?
+        .build()
+        .await
+        .map_err(RemoteError::Bus)?;
+    match tokio::time::timeout(FORWARD_TIMEOUT, call(&conn, method_of(Some(cmd)))).await {
+        Err(_) => Err(RemoteError::Timeout),
+        Ok(Ok(reply)) => Ok(reply),
+        Ok(Err(zbus::Error::MethodError(name, _, _)))
+            if matches!(
+                name.as_str(),
+                "org.freedesktop.DBus.Error.ServiceUnknown"
+                    | "org.freedesktop.DBus.Error.NameHasNoOwner"
+            ) =>
+        {
+            Err(RemoteError::NotRunning)
+        }
+        Ok(Err(e)) => Err(RemoteError::Bus(e)),
+    }
+}
+
+fn method_of(cmd: Option<CliCommand>) -> &'static str {
+    match cmd {
         None => "Show",
         Some(CliCommand::Accept) => "Accept",
         Some(CliCommand::Decline) => "Decline",
         Some(CliCommand::Hangup) => "Hangup",
         Some(CliCommand::Mute) => "Mute",
-        Some(CliCommand::Status) => return proxy.call("Status", &()).await,
-    };
-    proxy.call_method(method, &()).await?;
-    Ok("ok".into())
+        Some(CliCommand::Status) => "Status",
+    }
 }
 
+/// Ruft `method` der laufenden Instanz; `Status` gibt den Text zurück, alles andere „ok“.
+async fn call(conn: &Connection, method: &str) -> zbus::Result<String> {
+    let reply = conn
+        .call_method(Some(BUS_NAME), OBJECT_PATH, Some(INTERFACE), method, &())
+        .await?;
+    if method == "Status" {
+        reply.body().deserialize::<String>()
+    } else {
+        Ok("ok".into())
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,21 +197,13 @@ mod tests {
         let factory = move || Builder::address(addr.as_str());
 
         let first = Arc::new(FakeSink::default());
-        let claim = claim_or_forward_on(&factory, None, first.clone())
-            .await
-            .unwrap();
+        let claim = claim_or_forward_on(&factory, first.clone()).await.unwrap();
         let Claim::Primary(_conn) = claim else {
             panic!("erste Instanz muss den Namen bekommen")
         };
 
         let second = Arc::new(FakeSink::default());
-        let Claim::Forwarded(text) =
-            claim_or_forward_on(&factory, Some(CliCommand::Status), second.clone())
-                .await
-                .unwrap()
-        else {
-            panic!("zweite Instanz muss weiterleiten")
-        };
+        let text = remote_on(&factory, CliCommand::Status).await.unwrap();
         assert_eq!(text, "Bereit");
 
         for (cmd, expect) in [
@@ -165,23 +212,46 @@ mod tests {
             (CliCommand::Hangup, "hangup"),
             (CliCommand::Mute, "mute"),
         ] {
-            let Claim::Forwarded(_) = claim_or_forward_on(&factory, Some(cmd), second.clone())
-                .await
-                .unwrap()
-            else {
-                panic!()
-            };
+            assert_eq!(remote_on(&factory, cmd).await.unwrap(), "ok");
             assert_eq!(first.0.lock().unwrap().last().copied(), Some(expect));
         }
-        // Ohne Befehl: Show().
-        let Claim::Forwarded(_) = claim_or_forward_on(&factory, None, second.clone())
-            .await
-            .unwrap()
+        // Zweiter Start der App: Show().
+        let Claim::Forwarded(_) = claim_or_forward_on(&factory, second.clone()).await.unwrap()
         else {
             panic!()
         };
         assert_eq!(first.0.lock().unwrap().last().copied(), Some("show"));
         assert!(second.0.lock().unwrap().is_empty());
+    }
+
+    async fn name_owned(addr: &str) -> bool {
+        let conn = Builder::address(addr).unwrap().build().await.unwrap();
+        zbus::fdo::DBusProxy::new(&conn)
+            .await
+            .unwrap()
+            .name_has_owner(BUS_NAME.try_into().unwrap())
+            .await
+            .unwrap()
+    }
+
+    /// Ein CLI-Befehl ohne laufende Instanz darf den Namen nicht belegen: sonst bekäme die
+    /// danach gestartete App `NameTaken`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn remote_without_instance_reports_not_running_and_leaves_name_free() {
+        let bus = crate::test_bus_or_skip!();
+        let addr = bus.address.clone();
+        let factory = move || Builder::address(addr.as_str());
+        for cmd in [CliCommand::Status, CliCommand::Accept] {
+            let r = remote_on(&factory, cmd).await;
+            assert!(matches!(r, Err(RemoteError::NotRunning)), "{r:?}");
+            assert_eq!(r.unwrap_err().to_string(), "Claude Call läuft nicht.");
+        }
+        assert!(!name_owned(&bus.address).await, "Name wurde belegt");
+        // Die App bekommt den Namen danach ganz normal.
+        let Ok(Claim::Primary(_conn)) = claim_or_forward_on(&factory, Arc::new(HangingSink)).await
+        else {
+            panic!("App muss den Namen bekommen")
+        };
     }
 
     struct HangingSink;
@@ -202,18 +272,15 @@ mod tests {
         let bus = crate::test_bus_or_skip!();
         let addr = bus.address.clone();
         let factory = move || Builder::address(addr.as_str());
-        let Ok(Claim::Primary(_conn)) =
-            claim_or_forward_on(&factory, None, Arc::new(HangingSink)).await
+        let Ok(Claim::Primary(_conn)) = claim_or_forward_on(&factory, Arc::new(HangingSink)).await
         else {
             panic!()
         };
-        let err =
-            match claim_or_forward_on(&factory, Some(CliCommand::Status), Arc::new(HangingSink))
-                .await
-            {
-                Err(e) => e,
-                Ok(_) => panic!("Zeitüberschreitung erwartet"),
-            };
+        let err = match remote_on(&factory, CliCommand::Status).await {
+            Err(e) => e,
+            Ok(_) => panic!("Zeitüberschreitung erwartet"),
+        };
+        assert!(matches!(err, RemoteError::Timeout), "{err:?}");
         assert!(
             err.to_string().contains("Laufende Instanz antwortet nicht"),
             "{err}"

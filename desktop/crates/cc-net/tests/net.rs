@@ -120,6 +120,13 @@ async fn audio(
     if id == "busy" {
         return (StatusCode::CONFLICT, "x").into_response();
     }
+    if id == "stall" {
+        return ws.on_upgrade(|sock: WebSocket| async move {
+            // Liest nie: der Rückstau füllt die Warteschlange des Clients.
+            let _keep = sock;
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+    }
     if id == "gone" {
         return (StatusCode::GONE, "x").into_response();
     }
@@ -325,24 +332,19 @@ async fn audio_sends_hello_opus_and_frames() {
         serde_json::from_str::<Value>(&h).unwrap(),
         json!({"t":"hello","codec":"opus"})
     );
-    let Seen::Bin(b) = next_seen(&mut seen).await else {
-        panic!()
-    };
-    assert_eq!(b, vec![1, 2, 3]);
-    let Seen::Text(m) = next_seen(&mut seen).await else {
-        panic!()
-    };
-    assert_eq!(
-        serde_json::from_str::<Value>(&m).unwrap(),
-        json!({"t":"mute","on":true})
-    );
-    let Seen::Text(m) = next_seen(&mut seen).await else {
-        panic!()
-    };
-    assert_eq!(
-        serde_json::from_str::<Value>(&m).unwrap(),
-        json!({"t":"hangup"})
-    );
+    // Steuerung hat Vorrang vor Frames, die Reihenfolge der drei ist daher nicht fest.
+    let mut texts = Vec::new();
+    let mut bins = Vec::new();
+    for _ in 0..3 {
+        match next_seen(&mut seen).await {
+            Seen::Text(t) => texts.push(serde_json::from_str::<Value>(&t).unwrap()),
+            Seen::Bin(b) => bins.push(b),
+            other => panic!("unerwartet: {other:?}"),
+        }
+    }
+    assert_eq!(bins, vec![vec![1, 2, 3]]);
+    assert!(texts.contains(&json!({"t":"mute","on":true})));
+    assert!(texts.contains(&json!({"t":"hangup"})));
     assert_eq!(
         rx.recv().await,
         AudioIn::Msg(AudioServerMsg::Hello {
@@ -362,4 +364,49 @@ async fn audio_upgrade_409_is_conflict() {
     assert_eq!(e, Some(NetError::Conflict));
     let e = connect_audio(base, "tok".into(), "gone").await.err();
     assert_eq!(e, Some(NetError::Gone));
+}
+
+#[tokio::test(start_paused = true)]
+async fn events_connect_timeout_reports_closed() {
+    // Nimmt die Verbindung an, antwortet aber nie.
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = Url::parse(&format!("http://{}", l.local_addr().unwrap())).unwrap();
+    tokio::spawn(async move {
+        let _held = l.accept().await;
+        std::future::pending::<()>().await;
+    });
+    let (_ptx, prx) = watch::channel((true, false));
+    let (tx, mut rx) = mpsc::channel(16);
+    run_events(base, "tok".into(), "0.1.0", prx, tx).await;
+    assert_eq!(rx.recv().await, Some(EventsMsg::Closed { stop: None }));
+}
+
+#[tokio::test(start_paused = true)]
+async fn audio_connect_timeout_is_io_timeout() {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = Url::parse(&format!("http://{}", l.local_addr().unwrap())).unwrap();
+    tokio::spawn(async move {
+        let _held = l.accept().await;
+        std::future::pending::<()>().await;
+    });
+    let e = connect_audio(base, "tok".into(), "c1").await.err();
+    assert_eq!(e, Some(NetError::Io("timeout".into())));
+}
+
+#[tokio::test]
+async fn hangup_not_dropped_when_frame_queue_full() {
+    let (base, _seen) = start().await;
+    let (tx, _rx) = connect_audio(base, "tok".into(), "stall").await.unwrap();
+    let big = vec![0u8; 64 * 1024];
+    let mut full = false;
+    for _ in 0..20_000 {
+        if tx.send_frame(&big).is_err() {
+            full = true;
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(full, "Warteschlange wurde nie voll");
+    assert_eq!(tx.send_mute(true), Ok(()));
+    assert_eq!(tx.send_hangup(), Ok(()));
 }

@@ -1,5 +1,7 @@
 use cc_core::protocol::{CallDetail, CallRecord};
 use cc_core::state::AcceptOutcome;
+use std::time::Duration;
+
 use reqwest::Method;
 use serde::Deserialize;
 use serde_json::json;
@@ -44,7 +46,11 @@ impl std::error::Error for NetError {}
 
 impl From<reqwest::Error> for NetError {
     fn from(e: reqwest::Error) -> Self {
-        NetError::Io(e.to_string())
+        if e.is_timeout() {
+            NetError::Io("timeout".into())
+        } else {
+            NetError::Io(e.to_string())
+        }
     }
 }
 
@@ -93,7 +99,11 @@ impl Rest {
         Rest {
             base,
             token,
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(30))
+                .build()
+                .expect("HTTP-Client"),
         }
     }
 

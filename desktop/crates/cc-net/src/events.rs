@@ -3,11 +3,10 @@ use std::time::Duration;
 use cc_core::protocol::{CloseAction, ServerEvent, StopReason, close_action, hello, presence};
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::{mpsc, watch};
-use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use url::Url;
 
-use crate::{NetError, map_ws_error, ws_request};
+use crate::{NetError, connect_ws, ws_request};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum EventsMsg {
@@ -36,10 +35,10 @@ pub async fn run_events(
             return;
         }
     };
-    let mut ws = match connect_async(req).await {
-        Ok((ws, _)) => ws,
+    let mut ws = match connect_ws(req).await {
+        Ok(ws) => ws,
         Err(e) => {
-            let msg = match map_ws_error(e) {
+            let msg = match e {
                 NetError::Unauthorized => EventsMsg::Unauthorized,
                 _ => closed(None),
             };
@@ -59,6 +58,8 @@ pub async fn run_events(
         return;
     }
 
+    // Die Frist läuft ab dem letzten empfangenen Frame, Presence-Sendungen setzen sie nicht zurück.
+    let mut deadline = tokio::time::Instant::now() + READ_TIMEOUT;
     let stop = loop {
         tokio::select! {
             changed = presence_rx.changed() => {
@@ -72,7 +73,8 @@ pub async fn run_events(
                     break None;
                 }
             }
-            msg = tokio::time::timeout(READ_TIMEOUT, ws.next()) => {
+            msg = tokio::time::timeout_at(deadline, ws.next()) => {
+                deadline = tokio::time::Instant::now() + READ_TIMEOUT;
                 match msg {
                     Ok(Some(Ok(Message::Text(text)))) => {
                         let ev = ServerEvent::parse(&text);

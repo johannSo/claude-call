@@ -6,7 +6,26 @@ pub mod rest;
 
 pub use rest::NetError;
 
+use std::time::Duration;
+
 use url::Url;
+
+/// Zeitlimit für den Verbindungsaufbau eines WebSockets.
+pub(crate) const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Verbindet mit Zeitlimit; ein Ablauf wird zu `NetError::Io("timeout")`.
+pub(crate) async fn connect_ws(
+    req: tokio_tungstenite::tungstenite::handshake::client::Request,
+) -> Result<
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    NetError,
+> {
+    match tokio::time::timeout(WS_CONNECT_TIMEOUT, tokio_tungstenite::connect_async(req)).await {
+        Ok(Ok((ws, _))) => Ok(ws),
+        Ok(Err(e)) => Err(map_ws_error(e)),
+        Err(_) => Err(NetError::Io("timeout".into())),
+    }
+}
 
 /// Hängt `path` (mit führendem `/`) an die Basis-URL, auch wenn diese unter einem Unterpfad liegt.
 pub(crate) fn join(base: &Url, path: &str) -> String {

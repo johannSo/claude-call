@@ -3,11 +3,10 @@ use std::time::Duration;
 use cc_core::protocol::{AUDIO_HANGUP, AUDIO_PING, AudioServerMsg, audio_hello, audio_mute};
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
-use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use url::Url;
 
-use crate::{NetError, map_ws_error, ws_request};
+use crate::{NetError, connect_ws, ws_request};
 
 const OUT_QUEUE: usize = 256;
 const IN_QUEUE: usize = 256;
@@ -20,28 +19,34 @@ pub enum AudioIn {
     Closed,
 }
 
-/// Sendeseite. Die Aufrufe blockieren nie; ist die Warteschlange voll oder die
-/// Verbindung weg, geben sie einen Fehler zurück (ein Audio-Frame geht dann verloren).
+/// Sendeseite. Die Aufrufe blockieren nie. Ein Audio-Frame geht verloren, wenn seine
+/// Warteschlange voll ist; Steuerung (stumm, auflegen) hat eine eigene Warteschlange
+/// und wird vor Frames geschrieben.
 #[derive(Debug, Clone)]
 pub struct AudioTx {
-    tx: mpsc::Sender<Message>,
+    frames: mpsc::Sender<Message>,
+    control: mpsc::UnboundedSender<Message>,
 }
 
 impl AudioTx {
-    fn push(&self, m: Message) -> Result<(), NetError> {
-        self.tx.try_send(m).map_err(|e| NetError::Io(e.to_string()))
+    fn push_control(&self, m: Message) -> Result<(), NetError> {
+        self.control
+            .send(m)
+            .map_err(|e| NetError::Io(e.to_string()))
     }
 
     pub fn send_frame(&self, opus: &[u8]) -> Result<(), NetError> {
-        self.push(Message::binary(opus.to_vec()))
+        self.frames
+            .try_send(Message::binary(opus.to_vec()))
+            .map_err(|e| NetError::Io(e.to_string()))
     }
 
     pub fn send_mute(&self, on: bool) -> Result<(), NetError> {
-        self.push(Message::text(audio_mute(on)))
+        self.push_control(Message::text(audio_mute(on)))
     }
 
     pub fn send_hangup(&self) -> Result<(), NetError> {
-        self.push(Message::text(AUDIO_HANGUP))
+        self.push_control(Message::text(AUDIO_HANGUP))
     }
 }
 
@@ -64,13 +69,14 @@ pub async fn connect_audio(
 ) -> Result<(AudioTx, AudioRx), NetError> {
     let path = format!("/api/v1/devices/me/calls/{call_id}/audio");
     let req = ws_request(&base, &path, &token)?;
-    let (ws, _) = connect_async(req).await.map_err(map_ws_error)?;
+    let ws = connect_ws(req).await?;
     let (mut sink, mut stream) = ws.split();
     sink.send(Message::text(audio_hello()))
         .await
         .map_err(|e| NetError::Io(e.to_string()))?;
 
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(OUT_QUEUE);
+    let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel::<Message>();
     let (in_tx, in_rx) = mpsc::channel::<AudioIn>(IN_QUEUE);
 
     // Schreiben: Frames und Steuerung, dazu ein Ping als Keepalive.
@@ -79,6 +85,11 @@ pub async fn connect_audio(
         tick.tick().await;
         loop {
             let msg = tokio::select! {
+                biased;
+                c = ctl_rx.recv() => match c {
+                    Some(c) => c,
+                    None => break,
+                },
                 m = out_rx.recv() => match m {
                     Some(m) => m,
                     None => break,
@@ -108,5 +119,11 @@ pub async fn connect_audio(
         let _ = in_tx.send(AudioIn::Closed).await;
     });
 
-    Ok((AudioTx { tx: out_tx }, AudioRx { rx: in_rx }))
+    Ok((
+        AudioTx {
+            frames: out_tx,
+            control: ctl_tx,
+        },
+        AudioRx { rx: in_rx },
+    ))
 }

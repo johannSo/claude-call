@@ -12,7 +12,7 @@ Die Android-App liegt unter [`android/`](android/) (Kotlin, Jetpack Compose, ab 
 ## Handy einrichten
 
 1. Einen UnifiedPush-Verteiler installieren, z. B. [ntfy aus F-Droid](https://f-droid.org/packages/io.heckel.ntfy/), und ihn einmal öffnen.
-2. Claude Call installieren (`android/app/build/outputs/apk/…` nach dem Bauen) und öffnen.
+2. Claude Call installieren: die APK aus den [Releases](https://github.com/johannSo/claude-call/releases) laden und öffnen.
 3. In der Weboberfläche unter „Handys" einen Kopplungscode erzeugen und den QR-Code scannen, oder Adresse und Code von Hand eingeben. Im Heimnetz reicht die IP, auch mit `http://`.
 4. Die Checkliste in der App abarbeiten: Benachrichtigungen, Mikrofon, Anrufe im Vollbild, Akku-Optimierung für Claude Call und für den Verteiler aus. Erst dann klingelt das Handy zuverlässig, auch gesperrt und im Standby.
 5. „Testanruf anfordern": Der Echo-Bot ruft an und wiederholt, was du sagst.
@@ -29,6 +29,8 @@ CLAUDE_CALL_ADMIN_PASSWORD: "mindestens-8-zeichen"
 ```bash
 docker compose up -d
 ```
+
+Statt selbst zu bauen geht auch das fertige Image aus den Releases: in `docker-compose.yml` `build: .` entfernen und `image: ghcr.io/johannso/claude-call:<version>` eintragen.
 
 Beim ersten Start lädt der Server die Sprachmodelle (etwa 720 MB) ins Volume. Die Weboberfläche liegt unter der eingetragenen Adresse.
 
@@ -86,6 +88,16 @@ cd android
 ```
 
 Im Emulator erreicht die App den Server auf dem Rechner unter `http://10.0.2.2:8080`.
+
+Release-APKs werden mit dem eigenen Schlüssel signiert, sonst mit dem Debug-Schlüssel. Gradle liest ihn aus `CLAUDE_CALL_KEYSTORE`, `CLAUDE_CALL_KEYSTORE_PASSWORD`, `CLAUDE_CALL_KEY_ALIAS` und `CLAUDE_CALL_KEY_PASSWORD`, die Version aus `CLAUDE_CALL_VERSION` (z. B. `v0.2.0`). In GitHub Actions liegen dieselben Werte als Secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` und `ANDROID_KEY_PASSWORD`.
+
+## Release
+
+Ein Tag `vX.Y.Z` startet den Release-Workflow: Er baut das Image `ghcr.io/johannso/claude-call:X.Y.Z` und die signierte APK und legt das GitHub-Release mit APK und Prüfsumme an.
+
+```bash
+git tag v0.2.0 && git push origin v0.2.0
+```
 
 Simuliertes Handy: unter „Handys" einen Kopplungscode erzeugen, dann
 

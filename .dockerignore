@@ -6,3 +6,5 @@ web/node_modules
 web/.next
 web/out
 *.wav
+android
+.github

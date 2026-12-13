@@ -4,6 +4,16 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
+// Release builds set CLAUDE_CALL_VERSION (e.g. "v0.2.1"); the version code follows from it.
+val appVersion = providers.environmentVariable("CLAUDE_CALL_VERSION").orNull?.removePrefix("v") ?: "0.1.0"
+val appVersionCode = appVersion.substringBefore('-').split('.').map { it.toIntOrNull() ?: 0 }
+    .let { (it + listOf(0, 0, 0)).take(3) }
+    .let { (major, minor, patch) -> major * 10_000 + minor * 100 + patch }
+    .coerceAtLeast(1)
+
+// Release signing key, see README ("Android-App signieren"). Without it, release builds use the debug key.
+val releaseKeystore = providers.environmentVariable("CLAUDE_CALL_KEYSTORE").orNull
+
 android {
     namespace = "io.github.johannso.claudecall"
     compileSdk = 37
@@ -13,8 +23,8 @@ android {
         // Android 10: first version with an Opus encoder in MediaCodec.
         minSdk = 29
         targetSdk = 37
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = appVersionCode
+        versionName = appVersion
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -23,12 +33,22 @@ android {
         buildConfig = true
     }
 
+    signingConfigs {
+        if (releaseKeystore != null) {
+            create("release") {
+                storeFile = file(releaseKeystore)
+                storePassword = providers.environmentVariable("CLAUDE_CALL_KEYSTORE_PASSWORD").get()
+                keyAlias = providers.environmentVariable("CLAUDE_CALL_KEY_ALIAS").get()
+                keyPassword = providers.environmentVariable("CLAUDE_CALL_KEY_PASSWORD").get()
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            // Self-hosted app without a store: signed with the debug key unless you configure your own.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName(if (releaseKeystore != null) "release" else "debug")
         }
     }
 

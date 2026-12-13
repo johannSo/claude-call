@@ -41,7 +41,7 @@ type Server struct {
 type CallUserIn struct {
 	Reason  string `json:"reason" jsonschema:"Short reason shown on the incoming call screen, e.g. 'Frage zum Deployment'"`
 	Opening string `json:"opening" jsonschema:"First sentence(s) you say when the user answers. Spoken text, no markdown."`
-	Device  string `json:"device,omitempty" jsonschema:"Optional device name or id. Default: the user's most recently active phone."`
+	Device  string `json:"device,omitempty" jsonschema:"Optional device name or id. Default: all phones and active desktops ring."`
 }
 
 type CallUserOut struct {

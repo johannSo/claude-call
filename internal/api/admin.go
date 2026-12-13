@@ -13,6 +13,7 @@ import (
 	"github.com/johannSo/claude-call/internal/audio"
 	"github.com/johannSo/claude-call/internal/call"
 	"github.com/johannSo/claude-call/internal/config"
+	"github.com/johannSo/claude-call/internal/devicehub"
 	"github.com/johannSo/claude-call/internal/models"
 	"github.com/johannSo/claude-call/internal/push"
 	"github.com/johannSo/claude-call/internal/speech"
@@ -132,6 +133,9 @@ func (a *API) handleListDevices(w http.ResponseWriter, r *http.Request) {
 		*store.Device
 		PushHost string `json:"push_host,omitempty"`
 		InCall   bool   `json:"in_call"`
+		// Connected and Active are only set for desktops.
+		Connected *bool `json:"connected,omitempty"`
+		Active    *bool `json:"active,omitempty"`
 	}
 	out := make([]devOut, 0, len(devs))
 	for _, d := range devs {
@@ -140,6 +144,10 @@ func (a *API) handleListDevices(w http.ResponseWriter, r *http.Request) {
 			o.PushHost = u.Host
 		}
 		_, o.InCall = a.Calls.ActiveForDevice(d.ID)
+		if d.Kind == store.KindDesktop {
+			st := a.Hub.State(d.ID)
+			o.Connected, o.Active = &st.Connected, &st.Active
+		}
 		out = append(out, o)
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -166,13 +174,12 @@ func (a *API) handleRenameDevice(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) handleDeleteDevice(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if c, ok := a.Calls.ActiveForDevice(id); ok {
-		c.AdminHangup()
-	}
 	if err := a.Store.DeleteDevice(r.Context(), id); err != nil {
 		writeErr(w, http.StatusNotFound, "Gerät nicht gefunden")
 		return
 	}
+	a.Hub.Kick(id, devicehub.CloseRemoved, "removed")
+	a.Calls.DeviceRemoved(id)
 	a.Bus.Publish("devices", nil)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

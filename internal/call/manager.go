@@ -301,7 +301,9 @@ func (m *Manager) DesktopChanged(ctx context.Context, deviceID string) {
 			m.log.Info("desktop joins ringing call", "call", c.ID, "device", d.Name)
 			m.publishCall(c)
 		}
-		m.desktops.Send(deviceID, c.ringingEvent())
+		if s.Connected && !s.DND {
+			m.desktops.Send(deviceID, c.ringingEvent())
+		}
 		c.resendCancel([]*store.Device{d})
 	}
 }

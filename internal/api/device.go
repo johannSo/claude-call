@@ -15,6 +15,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/johannSo/claude-call/internal/call"
+	"github.com/johannSo/claude-call/internal/devicehub"
 	"github.com/johannSo/claude-call/internal/push"
 	"github.com/johannSo/claude-call/internal/store"
 )
@@ -25,15 +26,24 @@ func (a *API) handleRegisterDevice(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Code string `json:"code"`
 		Name string `json:"name"`
+		Kind string `json:"kind"`
 	}
 	if !readJSON(w, r, &req) {
+		return
+	}
+	kind := req.Kind
+	if kind == "" {
+		kind = store.KindAndroid
+	}
+	if kind != store.KindAndroid && kind != store.KindDesktop {
+		writeErr(w, http.StatusBadRequest, "Unbekannte Geräteart")
 		return
 	}
 	name := strings.TrimSpace(req.Name)
 	if len([]rune(name)) > 60 {
 		name = string([]rune(name)[:60])
 	}
-	d, tok, err := a.Store.RegisterDevice(r.Context(), strings.TrimSpace(req.Code), name, store.KindAndroid)
+	d, tok, err := a.Store.RegisterDevice(r.Context(), strings.TrimSpace(req.Code), name, kind)
 	if err != nil {
 		writeErr(w, http.StatusUnauthorized, "Kopplungscode ungültig oder abgelaufen")
 		return
@@ -42,6 +52,7 @@ func (a *API) handleRegisterDevice(w http.ResponseWriter, r *http.Request) {
 	a.Bus.Publish("devices", nil)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"device_id":        d.ID,
+		"kind":             d.Kind,
 		"device_token":     tok,
 		"name":             d.Name,
 		"vapid_public_key": a.Push.VAPIDPublicKey(),
@@ -85,10 +96,12 @@ func (a *API) handleDevicePush(w http.ResponseWriter, r *http.Request, d *store.
 }
 
 func (a *API) handleDeviceUnpair(w http.ResponseWriter, r *http.Request, d *store.Device) {
-	if c, ok := a.Calls.ActiveForDevice(d.ID); ok {
-		c.UserHangup()
+	if err := a.Store.DeleteDevice(r.Context(), d.ID); err != nil {
+		writeErr(w, http.StatusNotFound, "Gerät nicht gefunden")
+		return
 	}
-	a.Store.DeleteDevice(r.Context(), d.ID)
+	a.Hub.Kick(d.ID, devicehub.CloseRemoved, "removed")
+	a.Calls.DeviceRemoved(d.ID)
 	a.Bus.Publish("devices", nil)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -203,10 +216,16 @@ func (a *API) handleDeviceDecline(w http.ResponseWriter, r *http.Request, d *sto
 }
 
 func (a *API) handleDeviceHangup(w http.ResponseWriter, r *http.Request, d *store.Device) {
-	if c, ok := a.deviceCall(w, r, d); ok {
-		c.UserHangup()
-		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	c, ok := a.deviceCall(w, r, d)
+	if !ok {
+		return
 	}
+	if c.AnsweredBy() != d.ID {
+		writeErr(w, http.StatusConflict, "Nur das annehmende Gerät kann auflegen")
+		return
+	}
+	c.UserHangup()
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 // wsTransport adapts a WebSocket to call.Transport.
@@ -242,6 +261,18 @@ func (t *wsTransport) Close(reason string) {
 func (a *API) handleAudio(w http.ResponseWriter, r *http.Request, d *store.Device) {
 	c, ok := a.deviceCall(w, r, d)
 	if !ok {
+		return
+	}
+	// Answering is exclusive: claim the call before the upgrade so a second device gets a plain HTTP status.
+	switch err := c.AcceptBy(d.ID); {
+	case errors.Is(err, call.ErrAnsweredElsewhere):
+		writeErr(w, http.StatusConflict, err.Error())
+		return
+	case errors.Is(err, call.ErrCallNotActive):
+		writeErr(w, http.StatusGone, "Anruf ist bereits beendet")
+		return
+	case err != nil:
+		writeErr(w, http.StatusNotFound, "Anruf nicht gefunden oder bereits beendet")
 		return
 	}
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true}) // auth is the device token

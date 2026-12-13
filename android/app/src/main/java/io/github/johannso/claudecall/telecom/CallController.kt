@@ -64,7 +64,7 @@ class CallController(
             is PushPayload.CancelCall -> {
                 val st = _state.value
                 if (st.callId == p.callId && st.status == CallStatus.RINGING) {
-                    finish(p.reason.ifBlank { "no_answer" }, missed = true)
+                    finish(p.reason.ifBlank { "no_answer" }, missed = cancelIsMissed(p.reason))
                 }
                 handled += p.callId
             }
@@ -148,6 +148,10 @@ class CallController(
             try {
                 client.accept(callId)
             } catch (e: ApiException) {
+                if (e.code == 409) {
+                    finish("answered_elsewhere")
+                    return@launch
+                }
                 if (e.code == 404 || e.code == 410) {
                     finish("call_gone")
                     return@launch

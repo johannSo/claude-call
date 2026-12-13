@@ -38,7 +38,8 @@ fun endReasonText(reason: String?): String = when (reason) {
     "user_hung_up" -> "Du hast aufgelegt"
     "assistant_hung_up" -> "Claude hat aufgelegt"
     "declined" -> "Abgelehnt"
-    "no_answer", "missed" -> "Nicht angenommen"
+    "no_answer", "missed", "timeout" -> "Nicht angenommen"
+    "caller_hung_up" -> "Claude hat aufgelegt"
     "connection_lost" -> "Verbindung verloren"
     "orphaned" -> "Claude war nicht mehr erreichbar"
     "admin_hung_up" -> "In der Weboberfläche beendet"
@@ -46,6 +47,9 @@ fun endReasonText(reason: String?): String = when (reason) {
     "push_failed" -> "Push fehlgeschlagen"
     "call_gone" -> "Anruf ist bereits beendet"
     "unauthorized" -> "Gerät ist nicht mehr gekoppelt"
-    "answered_elsewhere" -> "Anderswo angenommen"
+    "answered_elsewhere" -> "Auf anderem Gerät angenommen"
     else -> "Anruf beendet"
 }
+
+/** Only an unanswered ring counts as missed; a cancel because someone else answered or Claude hung up does not. */
+fun cancelIsMissed(reason: String): Boolean = reason.isEmpty() || reason == "no_answer" || reason == "timeout"

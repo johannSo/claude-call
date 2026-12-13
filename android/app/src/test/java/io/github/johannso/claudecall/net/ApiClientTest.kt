@@ -45,7 +45,7 @@ class ApiClientTest {
         assertEquals("POST", req.method)
         assertEquals("/api/v1/devices/register", req.url.encodedPath)
         assertNull(req.headers["Authorization"])
-        assertEquals("""{"code":"ABCDEF123456","name":"Pixel 9"}""", req.body?.utf8())
+        assertEquals("""{"code":"ABCDEF123456","name":"Pixel 9","kind":"android"}""", req.body?.utf8())
     }
 
     @Test

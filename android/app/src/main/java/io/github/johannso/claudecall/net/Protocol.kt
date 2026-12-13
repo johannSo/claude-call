@@ -123,7 +123,7 @@ private fun JsonObject.bool(key: String): Boolean? = this[key]?.jsonPrimitive?.b
 // --- REST DTOs ---
 
 @Serializable
-data class RegisterRequest(val code: String, val name: String)
+data class RegisterRequest(val code: String, val name: String, val kind: String = "android")
 
 @Serializable
 data class RegisterResponse(

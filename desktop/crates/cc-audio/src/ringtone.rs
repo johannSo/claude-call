@@ -3,6 +3,7 @@
 use std::f32::consts::TAU;
 use std::sync::{Arc, OnceLock};
 
+use crate::AudioError;
 use crate::device::{AudioBackend, StreamInfo};
 
 /// Frequenzen der beiden Töne in Hz.
@@ -16,15 +17,19 @@ const RAMP_SECS: f32 = 0.01;
 /// Spielt den Klingelton über das Ausgabegerät des Backends, bis
 /// [`stop`](Self::stop) gerufen oder der Wert verworfen wird.
 ///
-/// Meldet der Stream einen Fehler, wird das nur protokolliert: Das Klingeln ist kurz,
-/// und das Overlay zeigt den Anruf ohnehin.
+/// Meldet der laufende Stream einen Fehler, wird das nur protokolliert: Das Klingeln ist
+/// kurz, und das Overlay zeigt den Anruf ohnehin.
 pub struct Ringtone {
     backend: Box<dyn AudioBackend>,
 }
 
 impl Ringtone {
-    /// `volume` von 0 bis 1 ist die Spitzenamplitude.
-    pub fn start<B: AudioBackend + 'static>(backend: B, volume: f32) -> Ringtone {
+    /// `volume` von 0 bis 1 ist die Spitzenamplitude. Lässt sich das Ausgabegerät nicht
+    /// öffnen, kommt der Fehler zurück.
+    pub fn start<B: AudioBackend + 'static>(
+        backend: B,
+        volume: f32,
+    ) -> Result<Ringtone, AudioError> {
         let mut backend: Box<dyn AudioBackend> = Box::new(backend);
         // Rate und Kanäle kennt erst das geöffnete Gerät; bis dahin kommt Stille.
         let info = Arc::new(OnceLock::<StreamInfo>::new());
@@ -35,17 +40,15 @@ impl Ringtone {
             None => out.fill(0.0),
         });
         let on_err = Box::new(|| tracing::warn!("Klingelton: Stream-Fehler"));
-        match backend.open_output(fill, on_err) {
-            Ok(i) if i.rate > 0 && i.channels > 0 => {
-                let _ = info.set(i);
-            }
-            Ok(i) => {
-                tracing::warn!("Klingelton: unbrauchbares Ausgabeformat {i:?}");
-                backend.close();
-            }
-            Err(e) => tracing::warn!("Klingelton: {e}"),
+        let i = backend.open_output(fill, on_err)?;
+        if i.rate == 0 || i.channels == 0 {
+            backend.close();
+            return Err(AudioError::Device(format!(
+                "unbrauchbares Ausgabeformat {i:?}"
+            )));
         }
-        Ringtone { backend }
+        let _ = info.set(i);
+        Ok(Ringtone { backend })
     }
 
     /// Hört auf zu klingeln. Mehrfacher Aufruf schadet nicht.
@@ -136,7 +139,7 @@ mod tests {
     #[test]
     fn ringtone_has_energy_then_pause() {
         let fake = FakeBackend::new(INFO, INFO);
-        let mut ring = Ringtone::start(fake.clone(), 0.8);
+        let mut ring = Ringtone::start(fake.clone(), 0.8).unwrap();
         let rate = INFO.rate as usize;
         // Die Ausgabe in kleinen Blöcken holen, wie ein Gerät es tut.
         let pull = |secs: f32| -> Vec<f32> {
@@ -170,16 +173,23 @@ mod tests {
     #[test]
     fn ringtone_volume_scales() {
         let fake = FakeBackend::new(INFO, INFO);
-        let _ring = Ringtone::start(fake.clone(), 0.1);
+        let _ring = Ringtone::start(fake.clone(), 0.1).unwrap();
         let on = fake.pull_output(INFO.rate as usize / 2);
         let peak = on.iter().fold(0.0f32, |m, s| m.max(s.abs()));
         assert!(peak > 0.05 && peak <= 0.1 + 1e-3, "Spitze {peak}");
     }
 
     #[test]
+    fn ringtone_open_failure_is_error() {
+        let fake = FakeBackend::new(INFO, INFO);
+        fake.set_fail_open(true);
+        assert!(Ringtone::start(fake.clone(), 0.5).is_err());
+    }
+
+    #[test]
     fn drop_stops_ringtone() {
         let fake = FakeBackend::new(INFO, INFO);
-        drop(Ringtone::start(fake.clone(), 0.5));
+        drop(Ringtone::start(fake.clone(), 0.5).unwrap());
         assert!(!fake.is_output_open());
     }
 }

@@ -115,13 +115,12 @@ impl AudioBackend for CpalBackend {
                 None,
             ),
             _ => {
-                let mut scratch = Vec::<f32>::new();
+                let mut scratch = vec![0.0f32; I16_SCRATCH];
+                let channels = usize::from(config.channels);
                 device.build_input_stream(
                     config,
                     move |data: &[i16], _: &cpal::InputCallbackInfo| {
-                        scratch.clear();
-                        scratch.extend(data.iter().map(|&s| f32::from(s) / 32_768.0));
-                        cb(&scratch);
+                        convert_input_i16(data, &mut scratch, channels, &mut cb);
                     },
                     err,
                     None,
@@ -160,16 +159,12 @@ impl AudioBackend for CpalBackend {
                 None,
             ),
             _ => {
-                let mut scratch = Vec::<f32>::new();
+                let mut scratch = vec![0.0f32; I16_SCRATCH];
+                let channels = usize::from(config.channels);
                 device.build_output_stream(
                     config,
                     move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
-                        scratch.clear();
-                        scratch.resize(data.len(), 0.0);
-                        fill(&mut scratch);
-                        for (d, s) in data.iter_mut().zip(&scratch) {
-                            *d = (s.clamp(-1.0, 1.0) * 32_767.0) as i16;
-                        }
+                        convert_output_i16(data, &mut scratch, channels, &mut fill);
                     },
                     err,
                     None,
@@ -212,16 +207,76 @@ fn choose_format(
         })
 }
 
-/// Fehler, nach denen der Stream weiterläuft, werden nur protokolliert. Alle anderen
-/// melden `on_err`.
-fn error_handler(what: &'static str, on_err: ErrorCallback) -> impl FnMut(cpal::Error) + Send {
-    move |e: cpal::Error| match e.kind() {
-        ErrorKind::Xrun | ErrorKind::DeviceChanged | ErrorKind::RealtimeDenied => {
-            tracing::debug!("{what}: {e}");
+/// Samples im vorab angelegten Wandlungspuffer für Geräte ohne `f32`.
+const I16_SCRATCH: usize = 8_192;
+
+/// Wandelt `i16` in Häppchen aus ganzen Frames, die in `scratch` passen. `scratch`
+/// wächst nie, im Echtzeit-Callback wird also kein Speicher angelegt.
+fn convert_input_i16(
+    data: &[i16],
+    scratch: &mut [f32],
+    channels: usize,
+    cb: &mut dyn FnMut(&[f32]),
+) {
+    let chunk = whole_frames(scratch.len(), channels);
+    for part in data.chunks(chunk) {
+        let buf = &mut scratch[..part.len()];
+        for (d, &s) in buf.iter_mut().zip(part) {
+            *d = f32::from(s) / 32_768.0;
         }
-        _ => {
-            tracing::warn!("{what}: Stream-Fehler: {e}");
+        cb(buf);
+    }
+}
+
+/// Gegenstück zu [`convert_input_i16`] für die Ausgabe.
+fn convert_output_i16(
+    data: &mut [i16],
+    scratch: &mut [f32],
+    channels: usize,
+    fill: &mut dyn FnMut(&mut [f32]),
+) {
+    let chunk = whole_frames(scratch.len(), channels);
+    for part in data.chunks_mut(chunk) {
+        let buf = &mut scratch[..part.len()];
+        buf.fill(0.0);
+        fill(buf);
+        for (d, s) in part.iter_mut().zip(buf.iter()) {
+            *d = (s.clamp(-1.0, 1.0) * 32_767.0) as i16;
+        }
+    }
+}
+
+/// Größte Zahl von Samples bis `len`, die aus ganzen Frames besteht (mindestens ein Frame).
+fn whole_frames(len: usize, channels: usize) -> usize {
+    let ch = channels.max(1);
+    (len / ch * ch).max(ch)
+}
+
+/// Fehler, nach denen der Stream nicht weiterläuft und neu gebaut werden muss.
+///
+/// ALSA beendet den Stream-Thread nur bei `DeviceNotAvailable`; bei allen anderen
+/// Fehlern läuft er weiter (`Xrun` repariert cpal selbst, `DeviceChanged` heißt
+/// „schon umgeleitet“).
+fn ends_stream(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::DeviceNotAvailable | ErrorKind::StreamInvalidated | ErrorKind::HostUnavailable
+    )
+}
+
+/// Fehler, die den Stream beenden, melden `on_err`. Alle anderen werden nur protokolliert,
+/// gedrosselt, weil manche Backends sie in jeder Periode wiederholen.
+fn error_handler(what: &'static str, on_err: ErrorCallback) -> impl FnMut(cpal::Error) + Send {
+    let mut logged = 0u64;
+    move |e: cpal::Error| {
+        if ends_stream(e.kind()) {
+            tracing::warn!("{what}: Stream beendet: {e}");
             on_err();
+            return;
+        }
+        logged += 1;
+        if logged.is_power_of_two() {
+            tracing::debug!(count = logged, "{what}: {e}");
         }
     }
 }
@@ -393,5 +448,45 @@ impl AudioBackend for FakeBackend {
         let mut inner = self.lock();
         inner.input = None;
         inner.output = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_stream_ending_errors_trigger_reopen() {
+        assert!(ends_stream(ErrorKind::DeviceNotAvailable));
+        assert!(ends_stream(ErrorKind::StreamInvalidated));
+        assert!(ends_stream(ErrorKind::HostUnavailable));
+        for kind in [
+            ErrorKind::Xrun,
+            ErrorKind::DeviceChanged,
+            ErrorKind::RealtimeDenied,
+            ErrorKind::BackendError,
+            ErrorKind::DeviceBusy,
+            ErrorKind::Other,
+        ] {
+            assert!(!ends_stream(kind), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn i16_chunks_cover_large_buffers_without_growth() {
+        let mut scratch = vec![0.0f32; I16_SCRATCH];
+        let ptr = scratch.as_ptr();
+        let data: Vec<i16> = (0..20_000).map(|i| (i % 100) as i16 * 300).collect();
+        let mut seen = Vec::new();
+        convert_input_i16(&data, &mut scratch, 2, &mut |c: &[f32]| {
+            assert_eq!(c.len() % 2, 0);
+            seen.extend_from_slice(c)
+        });
+        assert_eq!(seen.len(), data.len());
+        assert_eq!(seen[1], 300.0 / 32_768.0);
+        let mut out = vec![0i16; 20_000];
+        convert_output_i16(&mut out, &mut scratch, 2, &mut |c: &mut [f32]| c.fill(0.5));
+        assert!(out.iter().all(|&s| s == 16_383));
+        assert_eq!(scratch.as_ptr(), ptr, "kein Umlegen des Puffers");
     }
 }

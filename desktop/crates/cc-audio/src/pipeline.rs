@@ -20,11 +20,13 @@
 //! Soundserver auf beiden Seiten. AEC3 schätzt die genaue Verzögerung selbst; der Wert
 //! ist nur ein Startpunkt.
 //!
-//! **Neuöffnen.** Meldet ein Stream einen Fehler, werden beide Streams geschlossen und
-//! nach [`REOPEN_DELAY`] mit dem dann aktuellen Standardgerät neu geöffnet, höchstens
-//! [`MAX_REOPENS`]-mal pro [`REOPEN_WINDOW`]. Danach gibt die Pipeline auf;
-//! [`CallPipeline::is_failed`] meldet das. Opus, APM und Jitter-Buffer bleiben dabei
-//! erhalten, das Gespräch läuft weiter.
+//! **Neuöffnen.** Meldet ein Stream einen Fehler, der ihn beendet, werden beide Streams
+//! geschlossen und nach [`REOPEN_DELAY`] mit dem dann aktuellen Standardgerät neu
+//! geöffnet, höchstens [`MAX_REOPENS`]-mal pro [`REOPEN_WINDOW`]. Ist das Budget
+//! verbraucht, wartet die Pipeline, bis die älteste Neuöffnung aus dem Fenster fällt,
+//! und versucht es dann wieder; solange meldet [`CallPipeline::is_failed`] `true`.
+//! Opus und APM bleiben erhalten, das Gespräch läuft weiter. Was während der Lücke im
+//! Jitter-Buffer und in den Aufnahmepuffern lag, wird verworfen.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -119,6 +121,8 @@ struct Playback {
     info: StreamInfo,
     /// Größe des letzten Callback-Puffers in Samples, vom Callback geschrieben.
     period: Arc<AtomicUsize>,
+    /// Bitte an den Callback, den Ringpuffer zu leeren (`stop_playback`).
+    flush: Arc<AtomicBool>,
 }
 
 impl Playback {
@@ -226,6 +230,9 @@ impl<B: AudioBackend> Engine<B> {
         if self.shared.stop_playback.swap(false, Ordering::SeqCst) {
             self.jitter.stop_playback();
             self.render.clear();
+            if let Some(pb) = &self.playback {
+                pb.flush.store(true, Ordering::Release);
+            }
         }
         if self.shared.stream_error.swap(false, Ordering::SeqCst) && self.reopen_at.is_none() {
             tracing::warn!("Audio-Stream gestört, öffne neu");
@@ -257,8 +264,14 @@ impl<B: AudioBackend> Engine<B> {
         let (play_prod, mut play_cons) = HeapRb::<f32>::new(RING_SAMPLES).split();
         let period = Arc::new(AtomicUsize::new(0));
         let cb_period = Arc::clone(&period);
+        let flush = Arc::new(AtomicBool::new(false));
+        let cb_flush = Arc::clone(&flush);
         let output = Box::new(move |out: &mut [f32]| {
             cb_period.store(out.len(), Ordering::Relaxed);
+            // Nur der Callback darf den Ringpuffer leeren; er ist der Konsument.
+            if cb_flush.swap(false, Ordering::AcqRel) {
+                play_cons.clear();
+            }
             let n = play_cons.pop_slice(out);
             out[n..].fill(0.0);
         });
@@ -300,6 +313,7 @@ impl<B: AudioBackend> Engine<B> {
             resampler: play_rs,
             info: out_info,
             period,
+            flush,
         });
         Ok(())
     }
@@ -320,6 +334,8 @@ impl<B: AudioBackend> Engine<B> {
         self.capture = None;
         self.playback = None;
         self.cap_mono.clear();
+        self.cap_frame.clear();
+        self.render.clear();
     }
 
     fn schedule_reopen(&mut self, now: Instant) {
@@ -330,17 +346,20 @@ impl<B: AudioBackend> Engine<B> {
         {
             self.reopens.pop_front();
         }
-        if self.reopens.len() >= MAX_REOPENS {
-            self.reopen_at = None;
+        let mut at = now + REOPEN_DELAY;
+        if self.reopens.len() >= MAX_REOPENS
+            && let Some(&oldest) = self.reopens.front()
+        {
+            at = at.max(oldest + REOPEN_WINDOW);
             if !self.shared.failed.swap(true, Ordering::SeqCst) {
                 tracing::error!(
-                    "Audiogeräte {MAX_REOPENS}-mal in {} s neu geöffnet, gebe auf",
-                    REOPEN_WINDOW.as_secs()
+                    "Audiogeräte {MAX_REOPENS}-mal in {} s neu geöffnet, warte {} s",
+                    REOPEN_WINDOW.as_secs(),
+                    at.duration_since(now).as_secs()
                 );
             }
-            return;
         }
-        self.reopen_at = Some(now + REOPEN_DELAY);
+        self.reopen_at = Some(at);
     }
 
     fn reopen(&mut self, now: Instant) {
@@ -349,7 +368,12 @@ impl<B: AudioBackend> Engine<B> {
         // Was während der Störung ankam, ist veraltet.
         self.shared.stream_error.store(false, Ordering::SeqCst);
         match self.open_streams() {
-            Ok(()) => tracing::info!("Audiogeräte neu geöffnet"),
+            Ok(()) => {
+                tracing::info!("Audiogeräte neu geöffnet");
+                // Was während der Lücke ankam, ist veraltet: wieder mit dem Vorpuffer beginnen.
+                self.jitter.stop_playback();
+                self.shared.failed.store(false, Ordering::SeqCst);
+            }
             Err(e) => {
                 tracing::warn!("Neuöffnen gescheitert: {e}");
                 self.schedule_reopen(now);
@@ -564,13 +588,20 @@ impl CallPipeline {
         }
     }
 
-    /// Die Geräte ließen sich auch nach mehrmaligem Neuöffnen nicht betreiben; das
-    /// Gespräch hat kein Audio mehr.
+    /// `true`, solange das Gespräch kein Audio hat und die Pipeline auf das nächste
+    /// Fenster für das Neuöffnen wartet (siehe Moduldoku). Wird nach einem gelungenen
+    /// Neuöffnen wieder `false`; nur wenn die Pipeline gar nicht angelegt werden konnte,
+    /// bleibt es dauerhaft `true`.
     pub fn is_failed(&self) -> bool {
         self.shared.failed.load(Ordering::SeqCst)
     }
 
     /// Hält die Pipeline an und schließt die Geräte. Mehrfacher Aufruf schadet nicht.
+    ///
+    /// Blockiert, bis der Verarbeitungs-Thread beendet ist (meist wenige Millisekunden,
+    /// das Schließen der Geräte kann länger dauern). Aus async-Code daher in
+    /// `tokio::task::spawn_blocking` aufrufen. Das gilt auch fürs Verwerfen, denn `Drop`
+    /// ruft `stop`.
     pub fn stop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
         if let Some(t) = self.thread.take() {
@@ -845,13 +876,39 @@ mod tests {
             assert_eq!(h.fake.input_opens(), 2 + i, "Neuöffnen {}", i + 1);
             assert!(!h.shared.failed.load(Ordering::SeqCst));
         }
-        // Der sechste Fehler in derselben Minute: aufgeben.
+        // Der sechste Fehler in derselben Minute: warten, gestört melden.
         h.fake.fail_input();
         h.advance(Duration::from_millis(10));
         h.advance(Duration::from_millis(300));
         h.advance(Duration::from_secs(5));
         assert_eq!(h.fake.input_opens(), 6, "kein weiteres Neuöffnen");
         assert!(h.shared.failed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn reopen_waits_for_window_instead_of_failing() {
+        let mut h = Harness::new();
+        let first_reopen = h.now + Duration::from_millis(310);
+        for _ in 0..5 {
+            h.fake.fail_input();
+            h.advance(Duration::from_millis(10));
+            h.advance(Duration::from_millis(300));
+        }
+        assert_eq!(h.fake.input_opens(), 6);
+        h.fake.fail_input();
+        h.advance(Duration::from_millis(10));
+        assert!(h.shared.failed.load(Ordering::SeqCst), "Budget verbraucht");
+        // Kurz bevor die älteste Neuöffnung aus dem Fenster fällt: noch nichts.
+        let window_end = first_reopen + REOPEN_WINDOW;
+        let wait = window_end - h.now - Duration::from_millis(5);
+        h.advance(wait);
+        assert_eq!(h.fake.input_opens(), 6);
+        h.advance(Duration::from_millis(10));
+        assert_eq!(h.fake.input_opens(), 7, "nach dem Fenster wieder geöffnet");
+        assert!(!h.shared.failed.load(Ordering::SeqCst), "wieder in Ordnung");
+        h.drain_sent();
+        h.speak(400, &mut voice());
+        assert!(h.drain_sent().len() >= 18, "Frames fließen wieder");
     }
 
     #[test]
@@ -864,6 +921,63 @@ mod tests {
         }
         assert!(h.shared.failed.load(Ordering::SeqCst));
         assert_eq!(h.fake.input_opens(), 1);
+        // Taucht das Gerät wieder auf, erholt sich die Pipeline nach dem Fenster.
+        h.fake.set_fail_open(false);
+        h.advance(REOPEN_WINDOW);
+        assert_eq!(h.fake.input_opens(), 2);
+        assert!(!h.shared.failed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn reopen_drops_stale_audio() {
+        let mut h = Harness::new();
+        let mut enc = Encoder::new().unwrap();
+        h.fake.fail_output();
+        h.advance(Duration::from_millis(10));
+        // Während der Lücke kommt weiter Audio vom Server.
+        for _ in 0..5 {
+            h.incoming.try_send(enc.encode(&[0.2; FRAME])).unwrap();
+        }
+        h.advance(Duration::from_millis(10));
+        assert!(h.engine.jitter.fill_ms() > 0);
+        h.engine.cap_frame.extend_from_slice(&[0.5; 100]);
+        h.advance(Duration::from_millis(300));
+        assert_eq!(h.fake.output_opens(), 2);
+        assert_eq!(h.engine.jitter.fill_ms(), 0, "veraltetes Audio verworfen");
+        assert!(h.engine.cap_frame.is_empty());
+    }
+
+    #[test]
+    fn stop_playback_flushes_device_ring() {
+        let mut h = Harness::new();
+        let mut enc = Encoder::new().unwrap();
+        let mut n = 0u64;
+        let frames_10ms = SPEAKER.rate as usize / 100;
+        for _ in 0..30 {
+            let mut frame = [0.0f32; FRAME];
+            for s in frame.iter_mut() {
+                n += 1;
+                *s = 0.5 * (TAU * 440.0 * n as f32 / RATE as f32).sin();
+            }
+            h.incoming.try_send(enc.encode(&frame)).unwrap();
+            h.advance(Duration::from_millis(10));
+            h.fake.pull_output(frames_10ms);
+            h.advance(Duration::from_millis(10));
+            h.fake.pull_output(frames_10ms);
+        }
+        h.advance(Duration::from_millis(1));
+        assert!(
+            h.engine.playback.as_ref().unwrap().fill_ms() >= PLAYBACK_TARGET_MS,
+            "Ringpuffer gefüllt"
+        );
+        h.shared.stop_playback.store(true, Ordering::SeqCst);
+        h.advance(Duration::from_millis(1));
+        let out = h.fake.pull_output(frames_10ms);
+        assert!(
+            out.iter().all(|s| *s == 0.0),
+            "nach stop_playback noch {} im Gerätepuffer",
+            rms(&out)
+        );
     }
 
     #[test]

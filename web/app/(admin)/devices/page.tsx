@@ -49,7 +49,8 @@ function PairingPanel({ onDone }: { onDone: () => void }) {
     return () => clearInterval(t);
   }, [p]);
   useEvents((ev) => {
-    if (ev.type === "devices") onDone();
+    // Only a new pairing closes the panel; desktops publish "devices" on every presence change.
+    if (ev.type === "devices" && ev.data?.paired) onDone();
   });
 
   if (err) return <ErrorNote error={err} />;
@@ -63,9 +64,8 @@ function PairingPanel({ onDone }: { onDone: () => void }) {
       <div>
         <h2>Gerät koppeln</h2>
         <ol className="steps">
-          <li>Claude-Call-App öffnen und „Mit Server koppeln“ wählen.</li>
-          <li>Diesen Code scannen.</li>
-          <li>In der App einen UnifiedPush-Verteiler wählen, zum Beispiel ntfy.</li>
+          <li>Handy: In der Claude-Call-App „Mit Server koppeln“ wählen, diesen Code scannen und einen UnifiedPush-Verteiler wählen, zum Beispiel ntfy.</li>
+          <li>Desktop: In Claude Call unter „Koppeln“ Serveradresse und Code eingeben.</li>
         </ol>
         <p className="hint" style={{ marginTop: 14 }}>
           Ohne Kamera: Server <code>{p.server_url}</code>, Code <code>{p.code}</code>

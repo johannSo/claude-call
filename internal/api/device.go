@@ -49,7 +49,7 @@ func (a *API) handleRegisterDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.Log.Info("device paired", "device", d.ID, "name", d.Name)
-	a.Bus.Publish("devices", nil)
+	a.Bus.Publish("devices", map[string]string{"paired": d.ID})
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"device_id":        d.ID,
 		"kind":             d.Kind,

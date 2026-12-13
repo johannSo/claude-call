@@ -401,3 +401,32 @@ func TestRemovingOneTargetKeepsCallRinging(t *testing.T) {
 		t.Fatalf("active call = %+v, want %s still ringing", active.Call, c.ID)
 	}
 }
+
+// The web UI closes its pairing panel only on a "devices" event that names a new device,
+// because desktops also publish "devices" on every presence change.
+func TestRegisterPublishesPairedDevice(t *testing.T) {
+	e := newDeviceEnv(t)
+	ch, cancel := e.bus.Subscribe()
+	defer cancel()
+	e.token = ""
+	var reg struct {
+		DeviceID string `json:"device_id"`
+	}
+	e.do("POST", "/api/v1/devices/register", map[string]string{"code": mustCode(t, e.st), "kind": "desktop"}, http.StatusCreated, &reg)
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case ev := <-ch:
+			if ev.Type != "devices" {
+				continue
+			}
+			m, ok := ev.Data.(map[string]string)
+			if !ok || m["paired"] != reg.DeviceID {
+				t.Fatalf("devices event data = %#v, want paired=%s", ev.Data, reg.DeviceID)
+			}
+			return
+		case <-deadline:
+			t.Fatal("no devices event after registration")
+		}
+	}
+}

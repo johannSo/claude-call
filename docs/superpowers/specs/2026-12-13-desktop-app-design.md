@@ -8,6 +8,8 @@ Claude Call klingelt bisher nur auf dem Android-Handy. Sitzt du am Rechner, soll
 
 Zielsystem ist dein Rechner: Arch/CachyOS mit Hyprland, Omarchy-Shell (Quickshell), PipeWire und gnome-keyring.
 
+> **Nachtrag aus dem Bau:** Gebaut und von Hand geprüft wurde auf KDE Plasma mit KWin (Wayland, Layer-Shell), getestet in einer verschachtelten KWin-Sitzung. KDE Plasma ist damit Zielsystem neben Hyprland. Tray (StatusNotifierItem), gesperrter Bildschirm (`org.freedesktop.ScreenSaver`) und „Nicht stören“ (`org.freedesktop.Notifications`) nutzen, was Plasma anbietet.
+
 ## Ziele
 
 - Desktop-App für Linux/Wayland mit Tray-Icon, Overlay für eingehende Anrufe, Anruffenster, Verlauf und Koppeln.
@@ -17,7 +19,7 @@ Zielsystem ist dein Rechner: Arch/CachyOS mit Hyprland, Omarchy-Shell (Quickshel
 
 ## Nicht-Ziele
 
-- Andere Desktops als Wayland mit `wlr-layer-shell`, also kein X11, kein GNOME und kein KDE als Ziel. Es darf dort laufen, wird aber nicht gezielt unterstützt.
+- Andere Desktops als Wayland mit `wlr-layer-shell` (Hyprland, KDE Plasma mit KWin), also kein X11 und kein GNOME als Ziel. Es darf dort laufen, wird aber nicht gezielt unterstützt.
 - macOS und Windows.
 - Mehrere Benutzer. Der Server ist und bleibt ein Ein-Personen-Dienst.
 - Ein neues Audio-Transportprotokoll (etwa WebRTC oder QUIC). Der Desktop nutzt das Audio-WebSocket wie Android.
@@ -159,14 +161,15 @@ Gelesen: `internal/call`, `internal/api`, `internal/store`, `internal/push`, `in
 - Codec `opus` in beide Richtungen, 48 kHz mono, 20-ms-Frames, wie Android.
 - Die Echo-Unterdrückung bekommt Claudes Stimme als Referenzsignal, bevor sie zum Lautsprecher geht. Verarbeitung in 10-ms-Blöcken, dazu Rauschunterdrückung und automatische Lautstärkeregelung.
 - `webrtc-audio-processing` wird dynamisch gegen das Arch-Paket gelinkt.
-- Jitter-Buffer mit 40 bis 80 ms und Opus-PLC für verlorene Pakete. Der Server schickt schon 120 ms im Voraus.
+- Jitter-Buffer mit 40 bis 80 ms (Ziel 60 ms, höchstens 80 ms) und Opus-PLC für verlorene Pakete. Der Server schickt schon 120 ms im Voraus. Was davon am Anfang einer Äußerung über 80 ms hinausgeht, verwirft der Puffer.
 - Bricht ein Stream ab, etwa weil sich ein Bluetooth-Headset verbindet, öffnet die App ihn mit dem neuen Standardgerät wieder. Das Gespräch läuft weiter.
 - Klingelton über das Standard-Ausgabegerät mit eigener Lautstärke. Ist in der Shell „Nicht stören“ an, meldet der Desktop `presence dnd=true` und klingelt nicht.
 
 ### Aktivität erkennen
 
 - Über `ext-idle-notify-v1`: Nach 2 Minuten ohne Eingabe gilt der Desktop als inaktiv. Der Wert ist einstellbar.
-- Gesperrter Bildschirm und Ruhezustand zählen als inaktiv. Vor dem Ruhezustand (logind `PrepareForSleep`) trennt die App die Verbindung.
+- Gesperrter Bildschirm und Ruhezustand zählen als inaktiv. Gesperrt ist der Bildschirm, wenn logind für die eigene Sitzung `LockedHint` meldet (System-Bus; Sitzung aus `XDG_SESSION_ID`, sonst `session/auto`) oder `org.freedesktop.ScreenSaver` aktiv ist (`GetActive`/`ActiveChanged` auf dem Session-Bus, so bei KDE). Fehlt ein Dienst, gilt er als „nicht gesperrt“.
+- Vor dem Ruhezustand (logind `PrepareForSleep`) legt die App ein laufendes Gespräch auf und trennt die Verbindung. Dafür hält sie eine `delay`-Sperre (`Inhibit("sleep", …, "delay")`), die sie freigibt, sobald das Auflegen durch ist, spätestens nach 2 s. Nach dem Aufwachen nimmt sie die Sperre neu.
 
 ### Oberfläche
 
@@ -186,8 +189,8 @@ Gelesen: `internal/call`, `internal/api`, `internal/store`, `internal/push`, `in
 
 ### Steuerung und Lebenszyklus
 
-- Nur eine Instanz über den D-Bus-Namen `dev.claude-call.Desktop`. Ein zweiter Start öffnet das Fenster der laufenden Instanz.
-- CLI über D-Bus: `claude-call accept|decline|hangup|mute|status`, Beispiele für Hyprland in der README.
+- Nur eine Instanz über den D-Bus-Namen `dev.claudecall.Desktop` (Schnittstelle `dev.claudecall.Desktop1`, Objektpfad `/dev/claudecall/Desktop`). Ohne Bindestrich, weil Schnittstellennamen und Pfade keinen `-` erlauben, und alle drei sollen gleich heißen. Ein zweiter Start öffnet das Fenster der laufenden Instanz.
+- CLI über D-Bus: `claude-call accept|decline|hangup|mute|status`, Beispiele für Hyprland und KDE in der README. Die Befehle rufen nur die laufende Instanz auf und fordern den Namen nie selbst an; läuft keine, melden sie „Claude Call läuft nicht.“
 - systemd-User-Unit `claude-call.service` mit `Restart=on-failure`. Logs über `tracing` ins journald.
 
 ## Ablauf mit Abnahmekriterien
@@ -221,7 +224,7 @@ Gelesen: `internal/call`, `internal/api`, `internal/store`, `internal/push`, `in
 
 - **PNG-Abnahme beim Wechsel zu GTK4:** Statt Rune-PNGs gibt es Screenshots unter einem Wayland-Compositor ohne Bildschirm (`sway` headless mit `grim`). Das Abnahmekriterium „ein Bild pro Bildschirm und Zustand“ bleibt.
 - **Lizenz der App:** MIT, wie Rune. Dafür kommt eine `LICENSE`-Datei ins Repo, und das PKGBUILD trägt `license=('MIT')`.
-- **Paket:** Das PKGBUILD baut aus dem Quellcode und liegt im Repo unter `packaging/aur/`. So linkt die App gegen das `webrtc-audio-processing` des Zielsystems, und `release.yml` braucht keinen Arch-Container. Ins AUR hochladen ist ein eigener Schritt von Hand.
+- **Paket:** Das PKGBUILD baut aus dem Quellcode und liegt im Repo unter `desktop/packaging/`, bei den anderen Dateien zur Verpackung (AppImage, `.desktop`-Datei, Icons, User-Unit). Es baut aus Tags `desktop-v*`; `v*` bleiben den Server-Releases. So linkt die App gegen das `webrtc-audio-processing` des Zielsystems, und `release.yml` braucht keinen Arch-Container. Ins AUR hochladen ist ein eigener Schritt von Hand.
 - **„Nicht stören“:** Woher der Zustand kommt (Quickshell, D-Bus oder Datei), klärt der Rune-Test in Schritt 1. „Nicht stören“ hat immer Vorrang, auch wenn kein Handy gekoppelt ist. Lässt sich der Zustand nicht lesen, entfällt die Funktion vorerst.
 
 ## Vereinbarungen aus Schritt 2 für den Desktop-Client
@@ -236,6 +239,6 @@ So verhält sich der Server seit Schritt 2. Der Desktop-Client muss dazu passen:
 
 ## Offen für den Bau
 
-- Ob das Overlay den Tastaturfokus sofort beim Erscheinen nimmt oder erst nach einem Klick. Sofort heißt: Ein Enter, das du gerade tippst, nimmt den Anruf an. Der Rune-Test in Schritt 1 klärt, was möglich ist. Wenn beides geht: Fokus sofort, aber Enter erst ab 500 ms nach dem Erscheinen annehmen.
+- Ob das Overlay den Tastaturfokus sofort beim Erscheinen nimmt oder erst nach einem Klick. Sofort heißt: Ein Enter, das du gerade tippst, nimmt den Anruf an. Der Rune-Test in Schritt 1 klärt, was möglich ist. Wenn beides geht: Fokus sofort, aber Enter erst ab 500 ms nach dem Erscheinen annehmen. **Entschieden:** Das Overlay fordert den Fokus beim Erscheinen an (Rune `KeyPolicy::OnDemand` mit `request_keys`), hält ihn aber nicht fest: wer woanders hinklickt, tippt dort weiter. Die 500 ms zählen ab dem ersten Bild des Overlays auf dem Schirm.
 - Wie `core` die Zustände genau modelliert, wie die Crates intern aufgeteilt sind und welche Rust-Versionen der Abhängigkeiten gelten.
 - Wie lange der Desktop nach einem Neustart des Servers wartet, bevor er „getrennt“ anzeigt.

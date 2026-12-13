@@ -6,8 +6,14 @@ pkgdesc='Desktop-App für Claude Call: Overlay bei Anrufen, Gespräch über Mikr
 arch=(x86_64)
 url='https://github.com/johannSo/claude-call'
 license=('MIT')
-depends=(opus webrtc-audio-processing-1 alsa-lib dbus)
+# Gelinkt: opus, webrtc-audio-processing-1, alsa-lib. Zur Laufzeit per dlopen (wgpu/winit/Rune):
+# wayland, libxkbcommon, vulkan-icd-loader, fontconfig, libglvnd (EGL, falls Vulkan fehlt).
+# libdbus wird nicht gebraucht: D-Bus spricht die App selbst (zbus).
+depends=(opus webrtc-audio-processing-1 alsa-lib wayland libxkbcommon vulkan-icd-loader fontconfig
+         libglvnd)
 makedepends=(rust cargo pkgconf)
+# dbus-daemon für die D-Bus-Tests in check().
+checkdepends=(dbus)
 options=(!lto)
 # Eigenes Tag-Schema: `v*` sind Server-Releases (ohne Desktop-Release), `desktop-v*` die der Desktop-App.
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/desktop-v$pkgver.tar.gz")

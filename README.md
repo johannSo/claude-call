@@ -74,7 +74,7 @@ cd desktop/packaging
 makepkg -si
 ```
 
-Es installiert `claude-call`, die `.desktop`-Datei, das Icon und die User-Unit. Zum Bauen braucht es `rust`, `cargo` und `pkgconf`, zur Laufzeit `opus`, `webrtc-audio-processing-1`, `alsa-lib` und `dbus`.
+Es installiert `claude-call`, die `.desktop`-Datei, das Icon und die User-Unit. Zum Bauen braucht es `rust`, `cargo` und `pkgconf`, zur Laufzeit `opus`, `webrtc-audio-processing-1`, `alsa-lib`, `wayland`, `libxkbcommon`, `vulkan-icd-loader` (mit einem Vulkan-Treiber), `fontconfig` und `libglvnd`. Die Tests in `check()` brauchen `dbus-daemon` aus `dbus`.
 
 Andere Distributionen: das AppImage bauen. Es braucht Rust, `curl`, `python3`, `sha256sum`, `strip` und die Entwicklungspakete von `libopus` und `webrtc-audio-processing-1`. Es bringt `libopus` und `libwebrtc-audio-processing-1` mit; glibc, libstdc++, Grafiktreiber, Wayland und D-Bus kommen vom System. Gebaut wird gegen glibc und libstdc++ des Build-Rechners: Das AppImage läuft auf Systemen mit gleicher oder neuerer Version. Für ältere Systeme auf der ältesten Zieldistribution bauen.
 
@@ -138,11 +138,12 @@ KDE Plasma: Systemeinstellungen → Kurzbefehle → „Befehl hinzufügen“, al
 
 ### Abnahme von Hand
 
-Diese Punkte lassen sich nur am echten Gerät ausprobieren. Als Checkliste zum Durchgehen (Testanruf über das Tray-Menü oder in den Einstellungen auslösen):
+Diese Punkte lassen sich nur am echten Gerät ausprobieren. Als Checkliste zum Durchgehen. Ein Testanruf verbindet mit dem Echo-Bot und klingelt nur an einem Gerät: in der App über „Testanruf“ im Tray-Menü oder auf der Seite „Gespräch“ im Fenster, für ein bestimmtes Gerät auch in der Weboberfläche unter „Geräte“. Einen Anruf, der an allen Geräten zugleich klingelt, löst nur Claude aus (MCP-Werkzeug `call_user`, etwa in Claude Code mit „ruf mich an“).
 
-- [ ] **Echo-Unterdrückung:** Ein Gespräch über die Laptop-Lautsprecher und das Laptop-Mikrofon führen, ohne Kopfhörer. Claude spricht, und Claudes Stimme kommt nicht als eigene Sprache zurück: kein Selbstgespräch, keine abgehackten Sätze. Dann selbst in Claudes Satz hineinsprechen, die Wiedergabe soll abbrechen.
-- [ ] **Ruhezustand:** Laptop in den Ruhezustand schicken, aufwecken und von einem zweiten Gerät aus einen Testanruf auslösen. Der Tray zeigt nach höchstens 5 s wieder „Verbunden“, und der Anruf klingelt am Desktop. Ein vor dem Einschlafen klingelnder Anruf steht danach nicht mehr da.
-- [ ] **Annehmen auf dem Handy:** Einen Anruf auslösen und auf dem Handy annehmen. Das Klingeln am Desktop hört auf, das Overlay zeigt kurz „Auf anderem Gerät angenommen“ und verschwindet dann.
+- [ ] **Echo-Unterdrückung:** Ein Gespräch über die Laptop-Lautsprecher und das Laptop-Mikrofon führen, ohne Kopfhörer (echter Anruf über `call_user` oder Testanruf mit dem Echo-Bot). Claude spricht, und Claudes Stimme kommt nicht als eigene Sprache zurück: kein Selbstgespräch, keine abgehackten Sätze. Dann selbst in Claudes Satz hineinsprechen, die Wiedergabe soll abbrechen.
+- [ ] **Ruhezustand:** Laptop in den Ruhezustand schicken, aufwecken und von einem zweiten Gerät aus (etwa im Browser auf dem Handy) in der Weboberfläche unter „Geräte“ beim Desktop „Testanruf“ drücken. Der Tray zeigt nach höchstens 5 s wieder „Verbunden“, und der Anruf klingelt am Desktop. Ein vor dem Einschlafen klingelnder Anruf steht danach nicht mehr da. Wird während eines Gesprächs eingeschlafen, ist es danach auch auf dem Server beendet.
+- [ ] **Gesperrter Bildschirm:** Bildschirm sperren. In der Weboberfläche unter „Geräte“ steht der Desktop nach wenigen Sekunden auf „verbunden, inaktiv“, nach dem Entsperren wieder auf „verbunden, aktiv“.
+- [ ] **Annehmen auf dem Handy:** Claude über `call_user` anrufen lassen, sodass Handy und Desktop klingeln (ein Testanruf klingelt nur an einem Gerät und taugt dafür nicht). Auf dem Handy annehmen: Das Klingeln am Desktop hört auf, das Overlay zeigt kurz „Auf anderem Gerät angenommen“ und verschwindet dann.
 - [ ] **Dauertest über 24 Stunden:** `desktop/scripts/soak.sh --hours 24` (alle 5 Minuten ein Testanruf, einstellbar mit `--interval SEKUNDEN`). Das Skript startet einen eigenen Server auf einem freien lokalen Port und koppelt einen Headless-Client mit privater Konfiguration, Token-Datei und eigenem D-Bus, ohne Ton. Es fasst weder Schlüsselbund, Konfiguration noch den Produktivserver an. Am Ende steht eine Zusammenfassung („N Runden, N ok, N fehlgeschlagen“), der Exit-Code ist bei jedem Fehlschlag ungleich 0.
 
 ## Entwickeln

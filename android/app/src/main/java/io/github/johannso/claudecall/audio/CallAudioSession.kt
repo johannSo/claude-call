@@ -29,6 +29,17 @@ class ReconnectPolicy(private val windowMs: Long = 14_000) {
     fun shouldGiveUp(sinceDropMs: Long): Boolean = sinceDropMs >= windowMs
 }
 
+/**
+ * End reason for an audio upgrade the server refused with [code], or null if the failure is
+ * worth a reconnect. 401: unpaired; 404/410: the call is gone; 409: another device answered.
+ */
+fun upgradeFailureEndReason(code: Int?): String? = when (code) {
+    401 -> "unauthorized"
+    404, 410 -> "call_gone"
+    409 -> "answered_elsewhere"
+    else -> null
+}
+
 sealed interface SessionEvent {
     /** The WebSocket is up (first time or after a reconnect). */
     data object Connected : SessionEvent
@@ -196,13 +207,14 @@ class CallAudioSession(
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = dropped(gen, "closed $code $reason")
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-            val code = response?.code
-            if (code == 404 || code == 410 || code == 401) {
-                // The call is gone on the server (ended while we were away) or we're unpaired.
+            val endReason = upgradeFailureEndReason(response?.code)
+            if (endReason != null) {
+                // The call is gone on the server (ended while we were away), another device
+                // answered it, or we're unpaired: reconnecting would not help.
                 if (current()) {
                     synchronized(lock) { finished = true }
                     teardownAsync()
-                    post(SessionEvent.Ended(if (code == 401) "unauthorized" else "call_gone", byServer = false))
+                    post(SessionEvent.Ended(endReason, byServer = false))
                 }
                 return
             }

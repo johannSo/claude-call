@@ -160,7 +160,7 @@ func (a *API) handleDeviceGetCall(w http.ResponseWriter, r *http.Request, d *sto
 
 func (a *API) deviceCall(w http.ResponseWriter, r *http.Request, d *store.Device) (*call.Call, bool) {
 	c, ok := a.Calls.Get(r.PathValue("id"))
-	if !ok || c.DeviceID != d.ID {
+	if !ok || !c.Involves(d.ID) {
 		writeErr(w, http.StatusNotFound, "Anruf nicht gefunden oder bereits beendet")
 		return nil, false
 	}
@@ -172,18 +172,34 @@ func (a *API) handleDeviceAccept(w http.ResponseWriter, r *http.Request, d *stor
 	if !ok {
 		return
 	}
-	if !c.Accept() {
+	switch err := c.AcceptBy(d.ID); {
+	case errors.Is(err, call.ErrAnsweredElsewhere):
+		writeErr(w, http.StatusConflict, err.Error())
+		return
+	case errors.Is(err, call.ErrCallNotActive):
 		writeErr(w, http.StatusGone, "Anruf ist bereits beendet")
+		return
+	case err != nil:
+		writeErr(w, http.StatusNotFound, "Anruf nicht gefunden oder bereits beendet")
 		return
 	}
 	writeJSON(w, http.StatusOK, c.Snapshot())
 }
 
 func (a *API) handleDeviceDecline(w http.ResponseWriter, r *http.Request, d *store.Device) {
-	if c, ok := a.deviceCall(w, r, d); ok {
-		c.Decline()
-		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	c, ok := a.deviceCall(w, r, d)
+	if !ok {
+		return
 	}
+	switch err := c.DeclineBy(d.ID); {
+	case errors.Is(err, call.ErrNotRinging):
+		writeErr(w, http.StatusConflict, err.Error())
+		return
+	case err != nil:
+		writeErr(w, http.StatusNotFound, "Anruf nicht gefunden oder bereits beendet")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (a *API) handleDeviceHangup(w http.ResponseWriter, r *http.Request, d *store.Device) {
@@ -255,7 +271,7 @@ func (a *API) handleAudio(w http.ResponseWriter, r *http.Request, d *store.Devic
 		hello.Codec = call.CodecOpus
 	}
 	tr := &wsTransport{conn: conn, ctx: ctx}
-	media, err := c.Attach(tr, hello.Codec)
+	media, err := c.Attach(tr, hello.Codec, d.ID)
 	if err != nil {
 		conn.Close(websocket.StatusPolicyViolation, err.Error())
 		return

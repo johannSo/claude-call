@@ -24,6 +24,11 @@ var (
 	ErrQuietHours  = errors.New("Ruhezeit ist aktiv")
 	ErrRateLimited = errors.New("Anruflimit pro Stunde erreicht")
 	ErrNotFound    = errors.New("Anruf nicht gefunden")
+
+	ErrAnsweredElsewhere = errors.New("Anruf wurde auf einem anderen Gerät angenommen")
+	ErrNotRinging        = errors.New("Anruf klingelt nicht mehr")
+
+	errDesktopUnreachable = errors.New("Desktop nicht erreichbar")
 )
 
 // Voice is what a call needs from the speech engine.
@@ -52,6 +57,7 @@ type Manager struct {
 	st       *store.Store
 	voice    Voice
 	push     Pusher
+	desktops Desktops
 	bus      *events.Bus
 	settings *config.SettingsStore
 	log      *slog.Logger
@@ -59,19 +65,18 @@ type Manager struct {
 	// testCallSettings overrides validated settings in unit tests (tiny timeouts).
 	testCallSettings *config.CallSettings
 
-	mu       sync.Mutex
-	calls    map[string]*Call
-	byDevice map[string]*Call
-	closing  bool
+	mu      sync.Mutex
+	calls   map[string]*Call
+	closing bool
 }
 
-func NewManager(st *store.Store, v Voice, p Pusher, bus *events.Bus, s *config.SettingsStore, log *slog.Logger) *Manager {
-	return &Manager{st: st, voice: v, push: p, bus: bus, settings: s, log: log,
-		calls: map[string]*Call{}, byDevice: map[string]*Call{}}
+func NewManager(st *store.Store, v Voice, p Pusher, d Desktops, bus *events.Bus, s *config.SettingsStore, log *slog.Logger) *Manager {
+	return &Manager{st: st, voice: v, push: p, desktops: d, bus: bus, settings: s, log: log,
+		calls: map[string]*Call{}}
 }
 
 type StartOptions struct {
-	Device     string // id or name; empty = most recently seen device with push
+	Device     string // id or name; empty = every reachable device (see pickTargets)
 	Reason     string
 	Source     string // mcp | test
 	ClientName string
@@ -101,9 +106,13 @@ func (m *Manager) Start(ctx context.Context, o StartOptions) (*Call, error) {
 	if m.testCallSettings != nil {
 		cs = *m.testCallSettings
 	}
-	dev, err := m.pickDevice(ctx, o.Device)
+	targets, err := m.pickTargets(ctx, o.Device)
 	if err != nil {
 		return nil, err
+	}
+	targetID := ""
+	if strings.TrimSpace(o.Device) != "" {
+		targetID = targets[0].ID
 	}
 
 	m.mu.Lock()
@@ -111,7 +120,7 @@ func (m *Manager) Start(ctx context.Context, o StartOptions) (*Call, error) {
 		m.mu.Unlock()
 		return nil, errors.New("server is shutting down")
 	}
-	if _, busy := m.byDevice[dev.ID]; busy {
+	if len(m.calls) > 0 {
 		m.mu.Unlock()
 		return nil, ErrBusy
 	}
@@ -122,12 +131,11 @@ func (m *Manager) Start(ctx context.Context, o StartOptions) (*Call, error) {
 	if len([]rune(reason)) > 200 {
 		reason = string([]rune(reason)[:200])
 	}
-	c := newCall(m, store.NewID(), dev, reason, o.Source, o.ClientName, cs)
+	c := newCall(m, store.NewID(), targetID, targets, reason, o.Source, o.ClientName, cs)
 	m.calls[c.ID] = c
-	m.byDevice[dev.ID] = c
 	m.mu.Unlock()
 
-	rec := &store.CallRecord{ID: c.ID, DeviceID: dev.ID, Source: o.Source, ClientName: o.ClientName,
+	rec := &store.CallRecord{ID: c.ID, DeviceID: targetID, Source: o.Source, ClientName: o.ClientName,
 		Reason: reason, Status: string(StatusRinging), CreatedAt: c.CreatedAt}
 	if err := m.st.InsertCall(ctx, rec); err != nil {
 		m.forget(c)
@@ -136,50 +144,124 @@ func (m *Manager) Start(ctx context.Context, o StartOptions) (*Call, error) {
 	m.publishCall(c)
 	go c.watchdog()
 
-	ring := time.Duration(cs.RingTimeoutSec) * time.Second
-	err = m.push.Send(ctx, dev, push.Message{Type: "incoming_call", CallID: c.ID, Reason: reason,
-		ExpiresAt: time.Now().Add(ring).UTC()}, ring, true)
-	if err != nil {
-		m.log.Warn("push failed", "call", c.ID, "device", dev.Name, "err", err)
-		c.end("push_failed")
-		return nil, fmt.Errorf("Push an %s fehlgeschlagen: %w", dev.Name, err)
+	if err := m.ring(ctx, c, targets, time.Duration(cs.RingTimeoutSec)*time.Second); err != nil {
+		return nil, err
 	}
-	m.log.Info("call ringing", "call", c.ID, "device", dev.Name, "source", o.Source)
+	m.log.Info("call ringing", "call", c.ID, "devices", len(targets), "source", o.Source)
 	return c, nil
 }
 
-func (m *Manager) pickDevice(ctx context.Context, hint string) (*store.Device, error) {
+// ring notifies all targets in parallel: phones by push, desktops over their event connection.
+// A target that cannot be reached is dropped; if none is left, the call ends with "push_failed".
+func (m *Manager) ring(ctx context.Context, c *Call, targets []*store.Device, timeout time.Duration) error {
+	expires := c.CreatedAt.Add(timeout)
+	errs := make([]error, len(targets))
+	var wg sync.WaitGroup
+	for i, d := range targets {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if d.Kind == store.KindDesktop {
+				if !m.desktops.Send(d.ID, map[string]any{"t": "call.ringing", "call_id": c.ID, "reason": c.Reason,
+					"expires_at": expires.Format(time.RFC3339)}) {
+					errs[i] = errDesktopUnreachable
+				}
+				return
+			}
+			errs[i] = m.push.Send(ctx, d, push.Message{Type: "incoming_call", CallID: c.ID, Reason: c.Reason,
+				ExpiresAt: expires}, timeout, true)
+		}()
+	}
+	wg.Wait()
+
+	var failed []string
+	var failErrs []error
+	for i, err := range errs {
+		if err != nil {
+			m.log.Warn("ringing failed", "call", c.ID, "device", targets[i].Name, "err", err)
+			failed = append(failed, targets[i].Name)
+			failErrs = append(failErrs, err)
+		}
+	}
+	if len(failed) == 0 {
+		return nil
+	}
+	c.mu.Lock()
+	for i, err := range errs {
+		if err != nil {
+			delete(c.targets, targets[i].ID)
+		}
+	}
+	none := c.status == StatusRinging && len(c.targets) == 0
+	c.mu.Unlock()
+	if !none {
+		m.publishCall(c)
+		return nil
+	}
+	c.end("push_failed")
+	return fmt.Errorf("Push an %s fehlgeschlagen: %w", strings.Join(failed, ", "), errors.Join(failErrs...))
+}
+
+// pickTargets returns the devices a new call rings on. With a hint (ID or name) only that
+// device, if it can ring. Without: every phone with push and every active desktop; if there is
+// no phone, every connected desktop. Desktops in "do not disturb" never ring.
+func (m *Manager) pickTargets(ctx context.Context, hint string) ([]*store.Device, error) {
 	devs, err := m.st.ListDevices(ctx)
 	if err != nil {
 		return nil, err
 	}
+	phoneCanRing := func(d *store.Device) bool { return d.PushEndpoint != "" && d.PushStatus != "gone" }
 	hint = strings.TrimSpace(strings.ToLower(hint))
-	var candidates []*store.Device
+	if hint != "" {
+		for _, d := range devs {
+			if strings.ToLower(d.ID) != hint && strings.ToLower(d.Name) != hint {
+				continue
+			}
+			if d.Kind == store.KindDesktop && m.desktops.State(d.ID).Connected ||
+				d.Kind != store.KindDesktop && phoneCanRing(d) {
+				return []*store.Device{d}, nil
+			}
+		}
+		return nil, fmt.Errorf("Gerät %q nicht gefunden oder ohne UnifiedPush", hint)
+	}
+
+	var out, idleDesktops []*store.Device
+	phones := 0
 	for _, d := range devs {
-		if d.PushEndpoint == "" || d.PushStatus == "gone" {
+		if d.Kind != store.KindDesktop {
+			if phoneCanRing(d) {
+				out = append(out, d)
+				phones++
+			}
 			continue
 		}
-		if hint == "" || strings.ToLower(d.ID) == hint || strings.ToLower(d.Name) == hint {
-			candidates = append(candidates, d)
+		switch s := m.desktops.State(d.ID); {
+		case !s.Connected || s.DND:
+		case s.Active:
+			out = append(out, d)
+		default:
+			idleDesktops = append(idleDesktops, d)
 		}
 	}
-	if len(candidates) == 0 {
-		if hint != "" {
-			return nil, fmt.Errorf("Gerät %q nicht gefunden oder ohne UnifiedPush", hint)
-		}
+	if phones == 0 {
+		out = append(out, idleDesktops...)
+	}
+	if len(out) == 0 {
 		return nil, ErrNoDevice
 	}
-	sort.SliceStable(candidates, func(i, j int) bool {
-		a, b := candidates[i].LastSeenAt, candidates[j].LastSeenAt
-		if a == nil {
-			return false
+	return out, nil
+}
+
+// cancelOn tells devs to stop ringing: phones by push, desktops over their event connection.
+// It returns at once; the messages go out in the background.
+func (m *Manager) cancelOn(devs []*store.Device, callID, why string) {
+	for _, d := range devs {
+		if d.Kind == store.KindDesktop {
+			go m.desktops.Send(d.ID, map[string]any{"t": "call.cancelled", "call_id": callID, "why": why})
+			continue
 		}
-		if b == nil {
-			return true
-		}
-		return a.After(*b)
-	})
-	return candidates[0], nil
+		go m.push.Send(context.Background(), d, push.Message{Type: "cancel_call", CallID: callID, Reason: why}, 60*time.Second, true)
+	}
 }
 
 // Get returns a live call.
@@ -206,21 +288,26 @@ func (m *Manager) Active() []Snapshot {
 	return out
 }
 
-// ActiveForDevice returns the live call of a device, if any.
+// ActiveForDevice returns the live call that involves a device, if any.
 func (m *Manager) ActiveForDevice(deviceID string) (*Call, bool) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	c, ok := m.byDevice[deviceID]
-	return c, ok
+	cs := make([]*Call, 0, len(m.calls))
+	for _, c := range m.calls {
+		cs = append(cs, c)
+	}
+	m.mu.Unlock()
+	for _, c := range cs {
+		if c.Involves(deviceID) {
+			return c, true
+		}
+	}
+	return nil, false
 }
 
 func (m *Manager) forget(c *Call) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.calls, c.ID)
-	if m.byDevice[c.DeviceID] == c {
-		delete(m.byDevice, c.DeviceID)
-	}
 }
 
 func (m *Manager) publishCall(c *Call) {

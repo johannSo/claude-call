@@ -18,6 +18,7 @@ import (
 
 	"github.com/johannSo/claude-call/internal/call"
 	"github.com/johannSo/claude-call/internal/config"
+	"github.com/johannSo/claude-call/internal/devicehub"
 	"github.com/johannSo/claude-call/internal/events"
 	"github.com/johannSo/claude-call/internal/mcpserver"
 	"github.com/johannSo/claude-call/internal/models"
@@ -36,6 +37,7 @@ type Deps struct {
 	Models   *models.Manager
 	Voice    *voice.Engine
 	Calls    *call.Manager
+	Hub      *devicehub.Hub
 	Push     *push.Sender
 	Bus      *events.Bus
 	OAuth    *oauth.Server

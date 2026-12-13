@@ -2,13 +2,13 @@ package call
 
 import (
 	"context"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/johannSo/claude-call/internal/audio"
 	"github.com/johannSo/claude-call/internal/config"
-	"github.com/johannSo/claude-call/internal/push"
 	"github.com/johannSo/claude-call/internal/speech"
 	"github.com/johannSo/claude-call/internal/store"
 )
@@ -51,18 +51,19 @@ type Turn struct {
 
 // Snapshot is a JSON view of a live call.
 type Snapshot struct {
-	ID         string     `json:"id"`
-	DeviceID   string     `json:"device_id"`
-	DeviceName string     `json:"device_name"`
-	Reason     string     `json:"reason"`
-	Source     string     `json:"source"`
-	ClientName string     `json:"client_name,omitempty"`
-	Status     Status     `json:"status"`
-	Phase      Phase      `json:"phase"`
-	EndReason  string     `json:"end_reason,omitempty"`
-	Connected  bool       `json:"connected"`
-	CreatedAt  time.Time  `json:"created_at"`
-	AnsweredAt *time.Time `json:"answered_at"`
+	ID             string     `json:"id"`
+	Reason         string     `json:"reason"`
+	Source         string     `json:"source"`
+	ClientName     string     `json:"client_name,omitempty"`
+	Status         Status     `json:"status"`
+	Phase          Phase      `json:"phase"`
+	EndReason      string     `json:"end_reason,omitempty"`
+	Connected      bool       `json:"connected"`
+	CreatedAt      time.Time  `json:"created_at"`
+	AnsweredAt     *time.Time `json:"answered_at"`
+	RingingOn      []string   `json:"ringing_on"` // names of the target devices while ringing
+	AnsweredBy     string     `json:"answered_by,omitempty"`
+	AnsweredByName string     `json:"answered_by_name,omitempty"`
 }
 
 type utterance struct {
@@ -72,8 +73,7 @@ type utterance struct {
 
 type Call struct {
 	ID         string
-	DeviceID   string
-	DeviceName string
+	TargetID   string // the one device asked for when starting, or empty
 	Reason     string
 	Source     string
 	ClientName string
@@ -81,12 +81,13 @@ type Call struct {
 
 	m   *Manager
 	cfg config.CallSettings
-	dev *store.Device
 
 	op sync.Mutex // serializes SpeakAndListen / Hangup
 
 	mu           sync.Mutex
 	status       Status
+	targets      map[string]*store.Device // devices the call rings on, by ID
+	answeredBy   *store.Device
 	phase        Phase
 	endReason    string
 	answeredAt   *time.Time
@@ -101,11 +102,15 @@ type Call struct {
 	mediaUp  chan struct{} // signalled whenever media attaches
 }
 
-func newCall(m *Manager, id string, dev *store.Device, reason, source, client string, cfg config.CallSettings) *Call {
+func newCall(m *Manager, id, targetID string, targets []*store.Device, reason, source, client string, cfg config.CallSettings) *Call {
+	byID := make(map[string]*store.Device, len(targets))
+	for _, d := range targets {
+		byID[d.ID] = d
+	}
 	return &Call{
-		ID: id, DeviceID: dev.ID, DeviceName: dev.Name, Reason: reason, Source: source, ClientName: client,
-		CreatedAt: time.Now().UTC(), m: m, cfg: cfg, dev: dev,
-		status: StatusRinging, lastActivity: time.Now(),
+		ID: id, TargetID: targetID, Reason: reason, Source: source, ClientName: client,
+		CreatedAt: time.Now().UTC(), m: m, cfg: cfg,
+		status: StatusRinging, targets: byID, lastActivity: time.Now(),
 		answered: make(chan struct{}), ended: make(chan struct{}),
 		utter: make(chan utterance, 32), mediaUp: make(chan struct{}, 1),
 	}
@@ -114,9 +119,52 @@ func newCall(m *Manager, id string, dev *store.Device, reason, source, client st
 func (c *Call) Snapshot() Snapshot {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return Snapshot{ID: c.ID, DeviceID: c.DeviceID, DeviceName: c.DeviceName, Reason: c.Reason, Source: c.Source,
+	s := Snapshot{ID: c.ID, Reason: c.Reason, Source: c.Source,
 		ClientName: c.ClientName, Status: c.status, Phase: c.phase, EndReason: c.endReason,
-		Connected: c.media != nil, CreatedAt: c.CreatedAt, AnsweredAt: c.answeredAt}
+		Connected: c.media != nil, CreatedAt: c.CreatedAt, AnsweredAt: c.answeredAt, RingingOn: []string{}}
+	if c.status == StatusRinging {
+		for _, d := range c.targets {
+			s.RingingOn = append(s.RingingOn, d.Name)
+		}
+		sort.Strings(s.RingingOn)
+	}
+	if c.answeredBy != nil {
+		s.AnsweredBy, s.AnsweredByName = c.answeredBy.ID, c.answeredBy.Name
+	}
+	return s
+}
+
+// Involves reports whether deviceID is a target of the call or has answered it.
+func (c *Call) Involves(deviceID string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.involves(deviceID)
+}
+
+func (c *Call) involves(deviceID string) bool {
+	_, ok := c.targets[deviceID]
+	return ok || (c.answeredBy != nil && c.answeredBy.ID == deviceID)
+}
+
+// AnsweredBy returns the ID of the device that answered, or "".
+func (c *Call) AnsweredBy() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.answeredBy == nil {
+		return ""
+	}
+	return c.answeredBy.ID
+}
+
+// othersLocked returns the targets except deviceID. c.mu must be held.
+func (c *Call) othersLocked(deviceID string) []*store.Device {
+	var out []*store.Device
+	for id, d := range c.targets {
+		if id != deviceID {
+			out = append(out, d)
+		}
+	}
+	return out
 }
 
 func (c *Call) Status() Status {
@@ -163,27 +211,54 @@ func (c *Call) currentMedia() *Media {
 	return c.media
 }
 
-// Accept marks the call as answered (from the app's accept button or its audio connect).
-func (c *Call) Accept() bool {
+// AcceptBy answers the call on deviceID (from the app's accept button or its audio connect).
+// The first target device wins; repeating it from the same device is fine.
+func (c *Call) AcceptBy(deviceID string) error {
 	c.mu.Lock()
-	if c.status != StatusRinging {
-		ok := c.status == StatusActive
+	if !c.involves(deviceID) {
 		c.mu.Unlock()
-		return ok
+		return ErrNotFound
 	}
+	switch {
+	case c.status == StatusEnded:
+		c.mu.Unlock()
+		return ErrCallNotActive
+	case c.answeredBy != nil:
+		same := c.answeredBy.ID == deviceID
+		c.mu.Unlock()
+		if same {
+			return nil
+		}
+		return ErrAnsweredElsewhere
+	}
+	dev := c.targets[deviceID]
 	c.status = StatusActive
+	c.answeredBy = dev
 	n := time.Now().UTC()
 	c.answeredAt = &n
 	c.detachedAt = time.Now() // grace period for the audio connection starts now
+	others := c.othersLocked(deviceID)
 	close(c.answered)
 	c.mu.Unlock()
-	c.m.st.MarkCallAnswered(context.Background(), c.ID, c.DeviceID)
-	c.m.log.Info("call answered", "call", c.ID)
+
+	c.m.st.MarkCallAnswered(context.Background(), c.ID, deviceID)
+	c.m.log.Info("call answered", "call", c.ID, "device", dev.Name)
+	c.m.cancelOn(others, c.ID, "answered_elsewhere")
 	c.m.publishCall(c)
-	return true
+	return nil
 }
 
-func (c *Call) Decline()    { c.end("declined") }
+// DeclineBy ends the ringing call because deviceID declined it.
+func (c *Call) DeclineBy(deviceID string) error {
+	if !c.Involves(deviceID) {
+		return ErrNotFound
+	}
+	if !c.finish("declined", deviceID, true) {
+		return ErrNotRinging
+	}
+	return nil
+}
+
 func (c *Call) UserHangup() { c.end("user_hung_up") }
 func (c *Call) AdminHangup() {
 	c.end("admin_hung_up")
@@ -206,14 +281,37 @@ func (c *Call) WaitAnswered(ctx context.Context) string {
 	}
 }
 
-// end terminates the call exactly once.
-func (c *Call) end(reason string) {
-	c.mu.Lock()
-	if c.status == StatusEnded {
-		c.mu.Unlock()
-		return
+// cancelWhy maps an end reason to the "why" the other devices get.
+func cancelWhy(endReason string) string {
+	switch endReason {
+	case "declined":
+		return "declined"
+	case "no_answer":
+		return "timeout"
+	default:
+		return "caller_hung_up"
 	}
-	wasRinging := c.status == StatusRinging
+}
+
+// end terminates the call exactly once.
+func (c *Call) end(reason string) { c.endFrom(reason, "") }
+
+// endFrom terminates the call exactly once. originDeviceID (may be empty) is the device
+// that caused the end; it gets no cancellation.
+func (c *Call) endFrom(reason, originDeviceID string) { c.finish(reason, originDeviceID, false) }
+
+// finish ends the call unless it already ended (or, with onlyRinging, is no longer ringing).
+// It reports whether it ended the call.
+func (c *Call) finish(reason, originDeviceID string, onlyRinging bool) bool {
+	c.mu.Lock()
+	if c.status == StatusEnded || (onlyRinging && c.status != StatusRinging) {
+		c.mu.Unlock()
+		return false
+	}
+	var cancel []*store.Device
+	if c.status == StatusRinging {
+		cancel = c.othersLocked(originDeviceID)
+	}
 	c.status = StatusEnded
 	c.endReason = reason
 	c.phase = PhaseNone
@@ -234,10 +332,8 @@ func (c *Call) end(reason string) {
 	c.m.st.MarkCallEnded(ctx, c.ID, reason)
 	c.m.publishCall(c)
 	c.m.log.Info("call ended", "call", c.ID, "reason", reason)
-	if wasRinging && reason != "declined" {
-		// Stop the phone ringing.
-		go c.m.push.Send(ctx, c.dev, push.Message{Type: "cancel_call", CallID: c.ID, Reason: reason}, 60*time.Second, true)
-	}
+	c.m.cancelOn(cancel, c.ID, cancelWhy(reason)) // stop the other devices ringing
+	return true
 }
 
 // watchdog enforces ring timeout, lost connections and orphaned calls (Claude never came back).

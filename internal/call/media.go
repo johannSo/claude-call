@@ -51,13 +51,15 @@ type Media struct {
 
 var ErrCallNotActive = errors.New("call is not active")
 
-// Attach connects a phone transport to a call. The previous connection (if any) is replaced.
-func (c *Call) Attach(tr Transport, codec string) (*Media, error) {
+// Attach connects deviceID's audio transport to a call and answers it on that device if it
+// is still ringing. The previous connection (if any) is replaced. Only the answering device
+// may attach.
+func (c *Call) Attach(tr Transport, codec, deviceID string) (*Media, error) {
 	if codec != CodecOpus && codec != CodecPCM16 {
 		return nil, fmt.Errorf("unsupported codec %q", codec)
 	}
-	if c.Status() == StatusRinging {
-		c.Accept()
+	if err := c.AcceptBy(deviceID); err != nil {
+		return nil, err
 	}
 	if c.Status() != StatusActive {
 		return nil, ErrCallNotActive

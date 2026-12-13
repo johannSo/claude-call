@@ -15,6 +15,7 @@ import (
 
 	"github.com/johannSo/claude-call/internal/call"
 	"github.com/johannSo/claude-call/internal/config"
+	"github.com/johannSo/claude-call/internal/devicehub"
 	"github.com/johannSo/claude-call/internal/events"
 	"github.com/johannSo/claude-call/internal/fakephone"
 	"github.com/johannSo/claude-call/internal/mcpserver"
@@ -114,9 +115,10 @@ func newDeviceEnv(t *testing.T) *deviceEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	calls := call.NewManager(st, silentVoice{}, sender, bus, settings, log)
+	hub := devicehub.New()
+	calls := call.NewManager(st, silentVoice{}, sender, hub, bus, settings, log)
 	a := New(Deps{Env: &config.Env{PublicURL: "http://claude-call.test"}, Store: st, Settings: settings,
-		Models: models.NewManager(t.TempDir(), bus, log), Calls: calls, Push: sender, Bus: bus,
+		Models: models.NewManager(t.TempDir(), bus, log), Calls: calls, Hub: hub, Push: sender, Bus: bus,
 		OAuth: oauth.New(st, "http://claude-call.test", log), MCP: mcpserver.New(calls, "test", log), Log: log})
 	srv := httptest.NewServer(a.Handler())
 	t.Cleanup(func() {

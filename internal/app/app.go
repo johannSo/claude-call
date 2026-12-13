@@ -14,6 +14,7 @@ import (
 	"github.com/johannSo/claude-call/internal/api"
 	"github.com/johannSo/claude-call/internal/call"
 	"github.com/johannSo/claude-call/internal/config"
+	"github.com/johannSo/claude-call/internal/devicehub"
 	"github.com/johannSo/claude-call/internal/events"
 	"github.com/johannSo/claude-call/internal/mcpserver"
 	"github.com/johannSo/claude-call/internal/models"
@@ -60,10 +61,11 @@ func New(ctx context.Context, env *config.Env, web fs.FS, version string, log *s
 		st.Close()
 		return nil, fmt.Errorf("push: %w", err)
 	}
-	calls := call.NewManager(st, eng, pusher, bus, settings, log)
+	hub := devicehub.New()
+	calls := call.NewManager(st, eng, pusher, hub, bus, settings, log)
 	oa := oauth.New(st, env.PublicURL, log)
 	mcpSrv := mcpserver.New(calls, version, log)
-	a := api.New(api.Deps{Env: env, Store: st, Settings: settings, Models: mm, Voice: eng, Calls: calls,
+	a := api.New(api.Deps{Env: env, Store: st, Settings: settings, Models: mm, Voice: eng, Calls: calls, Hub: hub,
 		Push: pusher, Bus: bus, OAuth: oa, MCP: mcpSrv, Web: web, Log: log, Version: version})
 	return &App{Env: env, Log: log, Store: st, Settings: settings, Bus: bus, Models: mm, Voice: eng,
 		Calls: calls, OAuth: oa, API: a}, nil

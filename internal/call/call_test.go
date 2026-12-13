@@ -2,6 +2,7 @@ package call
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"path/filepath"
@@ -71,18 +72,79 @@ func (v *fakeVAD) Close() {}
 type fakePusher struct {
 	mu   sync.Mutex
 	msgs []push.Message
-	on   func(push.Message)
+	to   []string // device ID per entry in msgs
+	fail map[string]error
+	on   func(deviceID string, m push.Message)
 }
 
 func (p *fakePusher) Send(ctx context.Context, d *store.Device, m push.Message, ttl time.Duration, urgent bool) error {
 	p.mu.Lock()
+	if err := p.fail[d.ID]; err != nil {
+		p.mu.Unlock()
+		return err
+	}
 	p.msgs = append(p.msgs, m)
+	p.to = append(p.to, d.ID)
 	on := p.on
 	p.mu.Unlock()
 	if on != nil {
-		go on(m)
+		go on(d.ID, m)
 	}
 	return nil
+}
+
+// sent returns the pushes of type typ that went to deviceID.
+func (p *fakePusher) sent(deviceID, typ string) []push.Message {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var out []push.Message
+	for i, m := range p.msgs {
+		if p.to[i] == deviceID && m.Type == typ {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+type fakeDesktops struct {
+	mu     sync.Mutex
+	states map[string]DesktopState
+	msgs   map[string][]map[string]any
+}
+
+func (f *fakeDesktops) State(deviceID string) DesktopState {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.states[deviceID]
+}
+
+func (f *fakeDesktops) Send(deviceID string, v any) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.states[deviceID].Connected {
+		return false
+	}
+	f.msgs[deviceID] = append(f.msgs[deviceID], v.(map[string]any))
+	return true
+}
+
+func (f *fakeDesktops) set(deviceID string, s DesktopState) {
+	f.mu.Lock()
+	f.states[deviceID] = s
+	f.mu.Unlock()
+}
+
+// sent returns the events of type typ that went to deviceID.
+func (f *fakeDesktops) sent(deviceID, typ string) []map[string]any {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []map[string]any
+	for _, m := range f.msgs[deviceID] {
+		if m["t"] == typ {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 type fakeTransport struct {
@@ -118,6 +180,7 @@ type harness struct {
 	t      *testing.T
 	m      *Manager
 	pusher *fakePusher
+	desk   *fakeDesktops
 	dev    *store.Device
 }
 
@@ -140,10 +203,30 @@ func newHarness(t *testing.T, mut func(*config.CallSettings)) *harness {
 	if mut != nil {
 		mut(&s.Call)
 	}
-	p := &fakePusher{}
-	m := NewManager(st, &fakeVoice{text: "hallo welt"}, p, events.NewBus(), ss, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	p := &fakePusher{fail: map[string]error{}}
+	d := &fakeDesktops{states: map[string]DesktopState{}, msgs: map[string][]map[string]any{}}
+	m := NewManager(st, &fakeVoice{text: "hallo welt"}, p, d, events.NewBus(), ss, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	m.testCallSettings = &s.Call
-	return &harness{t: t, m: m, pusher: p, dev: dev}
+	return &harness{t: t, m: m, pusher: p, desk: d, dev: dev}
+}
+
+// addDevice pairs another device.
+func (h *harness) addDevice(name, kind string, withPush bool) *store.Device {
+	ctx := context.Background()
+	code, _, err := h.m.st.CreatePairingCode(ctx, time.Minute)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	d, _, err := h.m.st.RegisterDevice(ctx, code, name, kind)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	if withPush {
+		if err := h.m.st.SetDevicePush(ctx, d.ID, "https://push.example/"+name, "k", "a"); err != nil {
+			h.t.Fatal(err)
+		}
+	}
+	return d
 }
 
 // answer starts a call and attaches a transport once the push arrives.
@@ -151,12 +234,12 @@ func (h *harness) start(answer bool) (*Call, *Media, *fakeTransport) {
 	tr := &fakeTransport{}
 	var media *Media
 	ready := make(chan struct{})
-	h.pusher.on = func(m push.Message) {
-		if m.Type != "incoming_call" || !answer {
+	h.pusher.on = func(to string, m push.Message) {
+		if m.Type != "incoming_call" || !answer || to != h.dev.ID {
 			return
 		}
 		c, _ := h.m.Get(m.CallID)
-		med, err := c.Attach(tr, CodecPCM16)
+		med, err := c.Attach(tr, CodecPCM16, h.dev.ID)
 		if err != nil {
 			h.t.Error(err)
 		}
@@ -297,7 +380,7 @@ func TestConnectionLost(t *testing.T) {
 	c.WaitAnswered(context.Background())
 	media.Detach()
 	// Reconnect within grace keeps the call alive.
-	if _, err := c.Attach(&fakeTransport{}, CodecPCM16); err != nil {
+	if _, err := c.Attach(&fakeTransport{}, CodecPCM16, h.dev.ID); err != nil {
 		t.Fatal(err)
 	}
 	if c.Status() != StatusActive {
@@ -332,5 +415,266 @@ func TestBargeIn(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("no stop_playback sent")
+	}
+}
+
+// --- several target devices ---
+
+// eventually polls cond for up to 2 s.
+func eventually(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// waitCancelPush waits for exactly one cancel_call push to deviceID and checks its reason.
+func (h *harness) waitCancelPush(deviceID, why string) {
+	h.t.Helper()
+	eventually(h.t, "cancel_call to "+deviceID, func() bool { return len(h.pusher.sent(deviceID, "cancel_call")) > 0 })
+	got := h.pusher.sent(deviceID, "cancel_call")
+	if len(got) != 1 || got[0].Reason != why {
+		h.t.Fatalf("cancel_call to %s: want one with reason %q, got %+v", deviceID, why, got)
+	}
+}
+
+// waitCancelEvent waits for exactly one call.cancelled event to a desktop and checks why.
+func (h *harness) waitCancelEvent(deviceID, why string) {
+	h.t.Helper()
+	eventually(h.t, "call.cancelled to "+deviceID, func() bool { return len(h.desk.sent(deviceID, "call.cancelled")) > 0 })
+	got := h.desk.sent(deviceID, "call.cancelled")
+	if len(got) != 1 || got[0]["why"] != why {
+		h.t.Fatalf("call.cancelled to %s: want one with why %q, got %+v", deviceID, why, got)
+	}
+}
+
+func (h *harness) ring(o StartOptions) *Call {
+	h.t.Helper()
+	if o.Source == "" {
+		o.Source = "mcp"
+	}
+	c, err := h.m.Start(context.Background(), o)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return c
+}
+
+func TestRingsAllPhonesAndActiveDesktops(t *testing.T) {
+	h := newHarness(t, nil)
+	phone2 := h.addDevice("phone2", store.KindAndroid, true)
+	active := h.addDevice("desk-active", store.KindDesktop, false)
+	idle := h.addDevice("desk-idle", store.KindDesktop, false)
+	h.desk.set(active.ID, DesktopState{Connected: true, Active: true})
+	h.desk.set(idle.ID, DesktopState{Connected: true})
+
+	c := h.ring(StartOptions{Reason: "test"})
+	for _, id := range []string{h.dev.ID, phone2.ID} {
+		if got := h.pusher.sent(id, "incoming_call"); len(got) != 1 || got[0].CallID != c.ID {
+			t.Fatalf("incoming_call to %s: %+v", id, got)
+		}
+	}
+	rings := h.desk.sent(active.ID, "call.ringing")
+	if len(rings) != 1 || rings[0]["call_id"] != c.ID || rings[0]["reason"] != "test" {
+		t.Fatalf("call.ringing to active desktop: %+v", rings)
+	}
+	exp, err := time.Parse(time.RFC3339, rings[0]["expires_at"].(string))
+	if err != nil || exp.Before(c.CreatedAt) {
+		t.Fatalf("expires_at %v: %v", rings[0]["expires_at"], err)
+	}
+	if got := h.desk.sent(idle.ID, "call.ringing"); len(got) != 0 {
+		t.Fatalf("inactive desktop rang: %+v", got)
+	}
+	if on := c.Snapshot().RingingOn; len(on) != 3 {
+		t.Fatalf("ringing_on %v", on)
+	}
+}
+
+func TestInactiveDesktopRingsWhenNoPhone(t *testing.T) {
+	h := newHarness(t, nil)
+	h.m.st.DeleteDevice(context.Background(), h.dev.ID)
+	idle := h.addDevice("desk-idle", store.KindDesktop, false)
+	dnd := h.addDevice("desk-dnd", store.KindDesktop, false)
+	h.desk.set(idle.ID, DesktopState{Connected: true})
+	h.desk.set(dnd.ID, DesktopState{Connected: true, DND: true})
+
+	c := h.ring(StartOptions{})
+	if got := h.desk.sent(idle.ID, "call.ringing"); len(got) != 1 || got[0]["call_id"] != c.ID {
+		t.Fatalf("inactive desktop did not ring: %+v", got)
+	}
+	if got := h.desk.sent(dnd.ID, "call.ringing"); len(got) != 0 {
+		t.Fatalf("DND desktop rang: %+v", got)
+	}
+}
+
+func TestDNDDesktopNeverRings(t *testing.T) {
+	h := newHarness(t, nil)
+	h.m.st.DeleteDevice(context.Background(), h.dev.ID)
+	dnd := h.addDevice("desk-dnd", store.KindDesktop, false)
+	h.desk.set(dnd.ID, DesktopState{Connected: true, Active: true, DND: true})
+
+	if _, err := h.m.Start(context.Background(), StartOptions{Source: "mcp"}); err != ErrNoDevice {
+		t.Fatalf("want ErrNoDevice, got %v", err)
+	}
+}
+
+func TestHintRingsOnlyThatDevice(t *testing.T) {
+	h := newHarness(t, nil)
+	phone2 := h.addDevice("phone2", store.KindAndroid, true)
+
+	c := h.ring(StartOptions{Device: "phone2"})
+	if got := h.pusher.sent(phone2.ID, "incoming_call"); len(got) != 1 {
+		t.Fatalf("phone2 pushes: %+v", got)
+	}
+	if got := h.pusher.sent(h.dev.ID, "incoming_call"); len(got) != 0 {
+		t.Fatalf("phone 1 rang: %+v", got)
+	}
+	if c.TargetID != phone2.ID {
+		t.Fatalf("TargetID %q", c.TargetID)
+	}
+}
+
+func TestConcurrentAcceptExactlyOneWins(t *testing.T) {
+	h := newHarness(t, nil)
+	phone2 := h.addDevice("phone2", store.KindAndroid, true)
+	c := h.ring(StartOptions{})
+
+	ids := []string{h.dev.ID, phone2.ID}
+	errs := make([]error, 20)
+	var wg sync.WaitGroup
+	for i := range errs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[i] = c.AcceptBy(ids[i%2])
+		}()
+	}
+	wg.Wait()
+
+	winner := c.AnsweredBy()
+	loser := phone2.ID
+	if winner == phone2.ID {
+		loser = h.dev.ID
+	} else if winner != h.dev.ID {
+		t.Fatalf("answered by %q", winner)
+	}
+	for i, err := range errs {
+		if ids[i%2] == winner && err != nil {
+			t.Fatalf("winner call %d: %v", i, err)
+		}
+		if ids[i%2] == loser && err != ErrAnsweredElsewhere {
+			t.Fatalf("loser call %d: %v", i, err)
+		}
+	}
+	h.waitCancelPush(loser, "answered_elsewhere")
+	if got := h.pusher.sent(winner, "cancel_call"); len(got) != 0 {
+		t.Fatalf("winner got cancel_call: %+v", got)
+	}
+	rec, err := h.m.st.GetCall(context.Background(), c.ID)
+	if err != nil || rec.AnsweredBy != winner {
+		t.Fatalf("stored answered_by %+v %v", rec, err)
+	}
+}
+
+func TestDeclineEndsEverywhere(t *testing.T) {
+	h := newHarness(t, nil)
+	phone2 := h.addDevice("phone2", store.KindAndroid, true)
+	desk := h.addDevice("desk", store.KindDesktop, false)
+	h.desk.set(desk.ID, DesktopState{Connected: true, Active: true})
+	c := h.ring(StartOptions{})
+
+	if err := c.DeclineBy(h.dev.ID); err != nil {
+		t.Fatal(err)
+	}
+	if r := c.WaitAnswered(context.Background()); r != "declined" {
+		t.Fatalf("want declined, got %s", r)
+	}
+	h.waitCancelPush(phone2.ID, "declined")
+	h.waitCancelEvent(desk.ID, "declined")
+	if got := h.pusher.sent(h.dev.ID, "cancel_call"); len(got) != 0 {
+		t.Fatalf("declining phone got cancel_call: %+v", got)
+	}
+	if err := c.DeclineBy(phone2.ID); err != ErrNotRinging {
+		t.Fatalf("second decline: want ErrNotRinging, got %v", err)
+	}
+}
+
+func TestRingTimeoutCancelsWithTimeout(t *testing.T) {
+	h := newHarness(t, func(c *config.CallSettings) { c.RingTimeoutSec = 1 })
+	phone2 := h.addDevice("phone2", store.KindAndroid, true)
+	c := h.ring(StartOptions{})
+
+	if r := c.WaitAnswered(context.Background()); r != "no_answer" {
+		t.Fatalf("want no_answer, got %s", r)
+	}
+	h.waitCancelPush(h.dev.ID, "timeout")
+	h.waitCancelPush(phone2.ID, "timeout")
+}
+
+func TestCallerHangupCancelsWithCallerHungUp(t *testing.T) {
+	h := newHarness(t, nil)
+	phone2 := h.addDevice("phone2", store.KindAndroid, true)
+	desk := h.addDevice("desk", store.KindDesktop, false)
+	h.desk.set(desk.ID, DesktopState{Connected: true, Active: true})
+	c := h.ring(StartOptions{})
+
+	c.AdminHangup()
+	h.waitCancelPush(h.dev.ID, "caller_hung_up")
+	h.waitCancelPush(phone2.ID, "caller_hung_up")
+	h.waitCancelEvent(desk.ID, "caller_hung_up")
+}
+
+func TestPushFailureToOneDeviceKeepsRinging(t *testing.T) {
+	t.Run("one fails", func(t *testing.T) {
+		h := newHarness(t, nil)
+		h.addDevice("phone2", store.KindAndroid, true)
+		h.pusher.fail[h.dev.ID] = errors.New("boom")
+
+		c := h.ring(StartOptions{})
+		if on := c.Snapshot().RingingOn; len(on) != 1 || on[0] != "phone2" {
+			t.Fatalf("ringing_on %v", on)
+		}
+	})
+	t.Run("all fail", func(t *testing.T) {
+		h := newHarness(t, nil)
+		phone2 := h.addDevice("phone2", store.KindAndroid, true)
+		h.pusher.fail[h.dev.ID] = errors.New("boom")
+		h.pusher.fail[phone2.ID] = errors.New("boom")
+
+		ctx := context.Background()
+		if _, err := h.m.Start(ctx, StartOptions{Source: "mcp"}); err == nil {
+			t.Fatal("want error")
+		}
+		recs, _, err := h.m.st.ListCalls(ctx, 1, 0)
+		if err != nil || len(recs) != 1 || recs[0].EndReason != "push_failed" {
+			t.Fatalf("calls %+v %v", recs, err)
+		}
+	})
+}
+
+func TestBusyIsGlobal(t *testing.T) {
+	h := newHarness(t, nil)
+	h.addDevice("phone2", store.KindAndroid, true)
+	h.ring(StartOptions{Device: h.dev.ID})
+
+	if _, err := h.m.Start(context.Background(), StartOptions{Device: "phone2", Source: "mcp"}); err != ErrBusy {
+		t.Fatalf("want busy, got %v", err)
+	}
+}
+
+func TestAttachBySecondDeviceIsRefused(t *testing.T) {
+	h := newHarness(t, nil)
+	phone2 := h.addDevice("phone2", store.KindAndroid, true)
+	c := h.ring(StartOptions{})
+
+	if err := c.AcceptBy(h.dev.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Attach(&fakeTransport{}, CodecPCM16, phone2.ID); !errors.Is(err, ErrAnsweredElsewhere) {
+		t.Fatalf("want ErrAnsweredElsewhere, got %v", err)
 	}
 }

@@ -38,6 +38,8 @@ const STORE_RETRY: Duration = Duration::from_secs(30);
 const SECRET_SERVICE_GIVE_UP: Duration = Duration::from_secs(120);
 /// Höchstens so lange wartet das Beenden auf ein Auflegen per REST.
 const SHUTDOWN_HANGUP: Duration = Duration::from_secs(2);
+/// Höchstens so lange hält das Einschlafen auf, bis aufgelegt ist.
+pub const SLEEP_HANGUP: Duration = Duration::from_secs(2);
 const WAIT_KEYRING: &str = "Warte auf Schlüsselbund …";
 /// So viele Anrufe zeigt der Verlauf.
 const HISTORY_LIMIT: u32 = 20;
@@ -496,8 +498,23 @@ pub struct Inlets {
     pub active: watch::Sender<bool>,
     /// „Nicht stören“.
     pub dnd: watch::Sender<bool>,
-    /// `true` beim Einschlafen, `false` beim Aufwachen.
-    pub sleep: mpsc::Sender<bool>,
+    /// Einschlafen und Aufwachen.
+    pub sleep: mpsc::Sender<SleepMsg>,
+}
+
+/// Meldung von logind: `start` beim Einschlafen, sonst Aufwachen. `done` meldet der
+/// Controller, wenn er fürs Einschlafen fertig ist (aufgelegt, Verbindung zu), höchstens
+/// nach [`SLEEP_HANGUP`]; dann darf die Verzögerungssperre gehen.
+#[derive(Debug)]
+pub struct SleepMsg {
+    pub start: bool,
+    pub done: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl From<bool> for SleepMsg {
+    fn from(start: bool) -> SleepMsg {
+        SleepMsg { start, done: None }
+    }
 }
 
 /// Gegenstück zu [`Inlets`], gehört dem Controller.
@@ -505,7 +522,7 @@ pub struct Ports {
     cmd: mpsc::UnboundedReceiver<Command>,
     active: watch::Receiver<bool>,
     dnd: watch::Receiver<bool>,
-    sleep: mpsc::Receiver<bool>,
+    sleep: mpsc::Receiver<SleepMsg>,
     status: watch::Sender<String>,
 }
 
@@ -781,11 +798,11 @@ impl Controller {
                     self.presence((*active.borrow(), *dnd.borrow_and_update()));
                 }
                 s = sleep.recv(), if sleep_open => match s {
-                    Some(true) => {
+                    Some(SleepMsg { start: true, done }) => {
                         tracing::info!("Ruhezustand: Verbindung wird getrennt");
-                        self.input(Input::Sleep);
+                        self.prepare_sleep(done);
                     }
-                    Some(false) => {
+                    Some(SleepMsg { start: false, .. }) => {
                         tracing::info!("Aufgewacht: verbinde neu");
                         self.input(Input::Wake);
                     }
@@ -1375,9 +1392,43 @@ impl Controller {
         Some(s.call_id)
     }
 
+    /// Führt `input` aus, das ein laufendes Gespräch beendet (Ruhezustand, Beenden). Ging das
+    /// Auflegen über den Audio-WebSocket, wird zusätzlich per REST aufgelegt: dessen Schreiber
+    /// kommt vor dem Einschlafen oder beim Abbau der Laufzeit vielleicht nicht mehr dazu.
+    /// Ein doppeltes Auflegen schadet nicht (der Server antwortet mit 404).
+    fn end_call_hard(&mut self, input: Input) {
+        let over_ws = self
+            .session
+            .as_ref()
+            .filter(|s| s.link.is_some())
+            .map(|s| s.call_id.clone());
+        self.input(input);
+        if let Some(id) = over_ws
+            && self.session.is_none()
+        {
+            self.rest_hangup(id);
+        }
+    }
+
+    /// Vor dem Ruhezustand: auflegen, Verbindung trennen, dann `done` melden, sobald das
+    /// Auflegen per REST durch ist, höchstens nach [`SLEEP_HANGUP`].
+    fn prepare_sleep(&mut self, done: Option<tokio::sync::oneshot::Sender<()>>) {
+        self.end_call_hard(Input::Sleep);
+        let pending = futures_util::future::join_all(std::mem::take(&mut self.hangups));
+        // Steht wieder in `hangups`, damit auch ein Beenden darauf wartet.
+        self.hangups.push(tokio::spawn(async move {
+            if tokio::time::timeout(SLEEP_HANGUP, pending).await.is_err() {
+                tracing::warn!("Auflegen vor dem Ruhezustand nicht fertig geworden");
+            }
+            if let Some(done) = done {
+                let _ = done.send(());
+            }
+        }));
+    }
+
     /// Beim Beenden: Gespräch auflegen, Klingeln aus, Geräte schließen.
     async fn shutdown(&mut self) {
-        self.input(Input::UserHangup);
+        self.end_call_hard(Input::UserHangup);
         self.ringtone.stop();
         self.stop_audio();
         if let Some(t) = self.events_task.take() {
@@ -2170,7 +2221,7 @@ mod tests {
         conn.out.send(ringing("c1")).await.unwrap();
         r.status("Klingelt: Build fertig").await;
 
-        r.inlets.sleep.send(true).await.unwrap();
+        r.inlets.sleep.send(true.into()).await.unwrap();
         tokio::time::timeout(WAIT, conn.out.closed())
             .await
             .expect("Verbindung nicht getrennt");
@@ -2179,7 +2230,7 @@ mod tests {
         assert!(r.conns.try_recv().is_err());
 
         let woke = tokio::time::Instant::now();
-        r.inlets.sleep.send(false).await.unwrap();
+        r.inlets.sleep.send(false.into()).await.unwrap();
         let conn = r.next_conn().await;
         conn.out.send(EventsMsg::Connected).await.unwrap();
         r.status("Verbunden").await;
@@ -2202,8 +2253,8 @@ mod tests {
         r.status("Nicht gekoppelt").await;
         tokio::time::sleep(Duration::from_secs(600)).await;
         // Auch Aufwachen verbindet nicht neu.
-        r.inlets.sleep.send(true).await.unwrap();
-        r.inlets.sleep.send(false).await.unwrap();
+        r.inlets.sleep.send(true.into()).await.unwrap();
+        r.inlets.sleep.send(false.into()).await.unwrap();
         tokio::time::sleep(Duration::from_secs(60)).await;
         assert!(r.conns.try_recv().is_err());
         assert_eq!(r.calls.lock().unwrap().events, 1);
@@ -2249,8 +2300,8 @@ mod tests {
         let (_, calls, conns, audios) = fake_net(Ok(()));
         let r = rig_with(Creds::Missing, calls, conns, audios);
         r.status("Nicht gekoppelt").await;
-        r.inlets.sleep.send(true).await.unwrap();
-        r.inlets.sleep.send(false).await.unwrap();
+        r.inlets.sleep.send(true.into()).await.unwrap();
+        r.inlets.sleep.send(false.into()).await.unwrap();
         tokio::time::sleep(Duration::from_secs(5)).await;
         r.status("Nicht gekoppelt").await;
         assert_eq!(r.calls.lock().unwrap().events, 0);
@@ -2394,20 +2445,93 @@ mod tests {
     async fn controller_sleep_during_call_hangs_up() {
         let mut r = rig(Ok(()));
         let (_conn, audio) = r.start_call(true).await;
-        r.inlets.sleep.send(true).await.unwrap();
-        until("hangup über WebSocket", || {
-            audio.sent.lock().unwrap().iter().any(|m| m == "hangup")
-        })
-        .await;
+        let (done, ack) = tokio::sync::oneshot::channel();
+        r.inlets
+            .sleep
+            .send(SleepMsg {
+                start: true,
+                done: Some(done),
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(WAIT, ack)
+            .await
+            .expect("keine Rückmeldung")
+            .expect("Rückmeldung verworfen");
+        // Fertig heißt: über den WebSocket und per REST aufgelegt (der WebSocket-Schreiber
+        // könnte vor dem Einschlafen nicht mehr dazu kommen).
+        assert!(audio.sent.lock().unwrap().iter().any(|m| m == "hangup"));
+        assert_eq!(r.calls.lock().unwrap().hangup_done, ["c1"]);
         let dev = r.call_dev.clone();
         until("Geräte zu", || {
             !dev.is_input_open() && !dev.is_output_open()
         })
         .await;
         r.status("Ruhezustand").await;
-        assert!(r.hangups().is_empty());
-        r.inlets.sleep.send(false).await.unwrap();
+        r.inlets.sleep.send(false.into()).await.unwrap();
         r.connected().await;
+    }
+
+    /// Hängt das Auflegen per REST, kommt die Rückmeldung trotzdem nach höchstens 2 s.
+    #[tokio::test(start_paused = true)]
+    async fn controller_sleep_ack_after_at_most_2s() {
+        let (net, calls, conns, audios) = fake_net(Ok(()));
+        *net.hangup_delay.lock().unwrap() = Duration::from_secs(30);
+        let mut r = rig_with(Creds::Ready(net), calls, conns, audios);
+        let (_conn, _audio) = r.start_call(true).await;
+        let (done, ack) = tokio::sync::oneshot::channel();
+        let t0 = tokio::time::Instant::now();
+        r.inlets
+            .sleep
+            .send(SleepMsg {
+                start: true,
+                done: Some(done),
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(WAIT, ack).await.unwrap().unwrap();
+        let waited = t0.elapsed();
+        assert!(
+            waited >= SLEEP_HANGUP && waited < SLEEP_HANGUP + Duration::from_millis(500),
+            "{waited:?}"
+        );
+        assert_eq!(r.hangups(), ["c1"]);
+    }
+
+    /// Ohne Gespräch kommt die Rückmeldung sofort.
+    #[tokio::test]
+    async fn controller_sleep_ack_without_call() {
+        let mut r = rig(Ok(()));
+        r.connected().await;
+        let (done, ack) = tokio::sync::oneshot::channel();
+        r.inlets
+            .sleep
+            .send(SleepMsg {
+                start: true,
+                done: Some(done),
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), ack)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(r.hangups().is_empty());
+    }
+
+    /// Beenden mitten im Gespräch: zusätzlich zum Auflegen über den WebSocket (dessen
+    /// Schreiber beim Abbau der Laufzeit verloren gehen kann) auch per REST, abgewartet.
+    #[tokio::test]
+    async fn controller_quit_during_call_also_hangs_up_rest() {
+        let (net, calls, conns, audios) = fake_net(Ok(()));
+        *net.hangup_delay.lock().unwrap() = Duration::from_millis(300);
+        let mut r = rig_with(Creds::Ready(net), calls, conns, audios);
+        let (_conn, audio) = r.start_call(true).await;
+        r.ctl().send(Command::Quit);
+        let task = r.task;
+        tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
+        assert!(audio.sent.lock().unwrap().iter().any(|m| m == "hangup"));
+        assert_eq!(r.calls.lock().unwrap().hangup_done, vec!["c1".to_string()]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2588,7 +2712,7 @@ mod tests {
         until("DELETE /devices/me", || calls.lock().unwrap().unpair == 1).await;
         assert_eq!(log.lock().unwrap().as_slice(), ["forget:http://srv"]);
         // Kein Neuverbinden, auch nicht nach dem Aufwachen.
-        r.inlets.sleep.send(false).await.unwrap();
+        r.inlets.sleep.send(false.into()).await.unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(r.conns.try_recv().is_err());
     }

@@ -90,6 +90,10 @@ pub struct UserSettings {
     pub device_name: Option<String>,
 }
 
+/// Koppeln geht nicht, solange der Schlüsselbund gesperrt ist.
+pub const PAIR_KEYRING_LOCKED: &str =
+    "Schlüsselbund gesperrt – bitte entsperren und erneut koppeln";
+
 /// Hinweis, wenn der Gerätename leer ist.
 pub const EMPTY_DEVICE_NAME: &str = "Gerätename darf nicht leer sein";
 
@@ -1661,8 +1665,21 @@ pub async fn load_creds(config_dir: PathBuf, server_url: Option<String>) -> Cred
     }
 }
 
-/// Koppelt dieses Gerät: registriert es mit dem Kopplungscode, legt das Token in `store`
-/// und die Serveradresse in die Konfiguration unter `config_path`.
+/// Höchstens so lange darf das Löschen eines halb gekoppelten Geräts dauern.
+const PAIR_CLEANUP: Duration = Duration::from_secs(10);
+
+/// Fehlertext, wenn der Token-Speicher beim Koppeln nicht mitspielt.
+fn pair_store_error(e: &StoreError) -> String {
+    match e {
+        StoreError::Locked => PAIR_KEYRING_LOCKED.into(),
+        e => format!("Token nicht gespeichert: {}", store_error_text(e)),
+    }
+}
+
+/// Koppelt dieses Gerät: prüft den Token-Speicher, registriert das Gerät mit dem
+/// Kopplungscode, legt das Token in `store` und die Serveradresse in die Konfiguration unter
+/// `config_path`. Lässt sich das Token nicht speichern, wird das neue Gerät auf dem Server
+/// wieder gelöscht.
 pub async fn pair(
     server_url: &str,
     code: &str,
@@ -1672,7 +1689,14 @@ pub async fn pair(
 ) -> Result<(), String> {
     let server = normalize_server_url(server_url)?;
     let base = Url::parse(&server).map_err(|e| e.to_string())?;
-    let reg = Rest::new(base, None)
+    // Erst prüfen, ob das Token überhaupt gespeichert werden kann: das Registrieren verbraucht
+    // den Kopplungscode und legt auf dem Server ein Gerät an.
+    let probe = Arc::clone(&store);
+    tokio::task::spawn_blocking(move || probe.writable())
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| pair_store_error(&e))?;
+    let reg = Rest::new(base.clone(), None)
         .register(code.trim(), name)
         .await
         .map_err(|e| match e {
@@ -1681,11 +1705,27 @@ pub async fn pair(
             }
             e => format!("Kopplung fehlgeschlagen: {e}"),
         })?;
-    let token = reg.device_token;
-    tokio::task::spawn_blocking(move || store.set(&token))
+    let token = reg.device_token.clone();
+    let saved = tokio::task::spawn_blocking(move || store.set(&token))
         .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| format!("Token nicht gespeichert: {}", store_error_text(&e)))?;
+        .map_err(|e| StoreError::Io(e.to_string()))
+        .and_then(|r| r);
+    if let Err(e) = saved {
+        // Sonst bliebe auf dem Server ein Gerät zurück, dessen Token niemand kennt.
+        let rest = Rest::new(base, Some(reg.device_token.clone()));
+        match tokio::time::timeout(PAIR_CLEANUP, rest.unpair()).await {
+            Ok(Ok(())) => tracing::info!(
+                "Token nicht gespeichert, Gerät {} wieder gelöscht",
+                reg.device_id
+            ),
+            Ok(Err(err)) => tracing::warn!("Gerät {} nicht wieder gelöscht: {err}", reg.device_id),
+            Err(_) => tracing::warn!(
+                "Gerät {} nicht wieder gelöscht: Zeitüberschreitung",
+                reg.device_id
+            ),
+        }
+        return Err(pair_store_error(&e));
+    }
     let mut cfg = Config::load(config_path).map_err(|e| e.to_string())?;
     cfg.server_url = Some(server);
     cfg.save(config_path).map_err(|e| e.to_string())?;
@@ -2588,6 +2628,162 @@ mod tests {
         let task = r.task;
         tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
         assert_eq!(r.calls.lock().unwrap().hangup_done, vec!["c1".to_string()]);
+    }
+
+    /// Token-Speicher mit festen Antworten für `get` und `set`.
+    struct PairStore {
+        get: Result<Option<String>, StoreError>,
+        set: Result<(), StoreError>,
+        sets: Mutex<Vec<String>>,
+    }
+
+    impl TokenStore for PairStore {
+        fn get(&self) -> Result<Option<String>, StoreError> {
+            self.get.clone()
+        }
+        fn set(&self, t: &str) -> Result<(), StoreError> {
+            self.sets.lock().unwrap().push(t.into());
+            self.set.clone()
+        }
+        fn clear(&self) -> Result<(), StoreError> {
+            Ok(())
+        }
+    }
+
+    /// Ein HTTP-Server, der nur Koppeln und Entkoppeln kann und mitschreibt, was ankam
+    /// (`METHODE PFAD TOKEN`).
+    async fn pairing_server() -> (String, Arc<Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&log);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let seen = Arc::clone(&seen);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let head_end = loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break i + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                    let header = |name: &str| {
+                        head.lines().find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+                        })
+                    };
+                    let len: usize = header("content-length")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                    while buf.len() < head_end + len {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let mut first = head.lines().next().unwrap_or("").split(' ');
+                    let (method, path) = (first.next().unwrap_or(""), first.next().unwrap_or(""));
+                    let token = header("authorization")
+                        .and_then(|v| v.strip_prefix("Bearer ").map(str::to_string))
+                        .unwrap_or_else(|| "-".into());
+                    seen.lock()
+                        .unwrap()
+                        .push(format!("{method} {path} {token}"));
+                    let (status, body) = match (method, path) {
+                        ("POST", "/api/v1/devices/register") => (
+                            "200 OK",
+                            r#"{"device_id":"d9","device_token":"tok-neu","name":"Laptop"}"#,
+                        ),
+                        ("DELETE", "/api/v1/devices/me") => ("200 OK", r#"{"ok":true}"#),
+                        _ => ("404 Not Found", r#"{"error":"nicht gefunden"}"#),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (base, log)
+    }
+
+    /// Gesperrter Schlüsselbund: gar nicht erst registrieren (der Code bliebe sonst verbraucht
+    /// und auf dem Server ein Gerät ohne Token zurück).
+    #[tokio::test]
+    async fn pair_with_locked_store_does_not_register() {
+        let (base, log) = pairing_server().await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(PairStore {
+            get: Err(StoreError::Locked),
+            set: Ok(()),
+            sets: Mutex::default(),
+        });
+        let r = pair(
+            &base,
+            "ABC123",
+            "Laptop",
+            store.clone(),
+            &dir.path().join("c.toml"),
+        )
+        .await;
+        assert_eq!(r, Err(PAIR_KEYRING_LOCKED.to_string()));
+        assert!(log.lock().unwrap().is_empty(), "{:?}", log.lock().unwrap());
+        assert!(store.sets.lock().unwrap().is_empty());
+    }
+
+    /// Schlägt das Speichern nach dem Registrieren fehl, wird das neue Gerät mit seinem Token
+    /// wieder gelöscht, und die Konfiguration bleibt unverändert.
+    #[tokio::test]
+    async fn pair_store_failure_deletes_new_device() {
+        let (base, log) = pairing_server().await;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("c.toml");
+        let store = Arc::new(PairStore {
+            get: Ok(None),
+            set: Err(StoreError::Locked),
+            sets: Mutex::default(),
+        });
+        let r = pair(&base, "ABC123", "Laptop", store.clone(), &cfg).await;
+        assert_eq!(r, Err(PAIR_KEYRING_LOCKED.to_string()));
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                "POST /api/v1/devices/register -",
+                "DELETE /api/v1/devices/me tok-neu"
+            ]
+        );
+        assert_eq!(*store.sets.lock().unwrap(), ["tok-neu"]);
+        assert_eq!(Config::load(&cfg).unwrap().server_url, None);
+    }
+
+    #[tokio::test]
+    async fn pair_happy_path_stores_token_and_server() {
+        let (base, log) = pairing_server().await;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("c.toml");
+        let store = Arc::new(PairStore {
+            get: Ok(None),
+            set: Ok(()),
+            sets: Mutex::default(),
+        });
+        pair(&base, "ABC123", "Laptop", store.clone(), &cfg)
+            .await
+            .unwrap();
+        assert_eq!(*log.lock().unwrap(), ["POST /api/v1/devices/register -"]);
+        assert_eq!(*store.sets.lock().unwrap(), ["tok-neu"]);
+        assert_eq!(Config::load(&cfg).unwrap().server_url, Some(base));
     }
 
     /// Secret Service, der erst nach `ready_after` Anfragen antwortet (`usize::MAX`: nie).

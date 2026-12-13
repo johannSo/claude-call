@@ -23,6 +23,11 @@ pub trait TokenStore: Send + Sync {
     fn get(&self) -> Result<Option<String>, StoreError>;
     fn set(&self, t: &str) -> Result<(), StoreError>;
     fn clear(&self) -> Result<(), StoreError>;
+    /// Ob `set` voraussichtlich klappt (etwa: Schlüsselbund entsperrt). Fragt nichts ab, was
+    /// einen Entsperr-Dialog öffnet.
+    fn writable(&self) -> Result<(), StoreError> {
+        self.get().map(|_| ())
+    }
 }
 
 pub struct FileStore {

@@ -123,6 +123,7 @@ func (a *API) Handler() http.Handler {
 	dev("POST /api/v1/devices/me/calls/{id}/decline", a.handleDeviceDecline)
 	dev("POST /api/v1/devices/me/calls/{id}/hangup", a.handleDeviceHangup)
 	dev("GET /api/v1/devices/me/calls/{id}/audio", a.handleAudio)
+	mux.Handle("GET /api/v1/devices/me/events", requireHeaderToken(a.requireDevice(a.handleDeviceEvents)))
 
 	// --- frontend ---
 	mux.Handle("/", a.staticHandler())

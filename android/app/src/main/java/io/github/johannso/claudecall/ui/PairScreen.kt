@@ -52,6 +52,7 @@ import io.github.johannso.claudecall.data.Pairing
 import io.github.johannso.claudecall.data.PairingLink
 import io.github.johannso.claudecall.net.ApiClient
 import io.github.johannso.claudecall.net.ApiException
+import io.github.johannso.claudecall.data.LocalNetwork
 import kotlinx.coroutines.launch
 import java.io.IOException
 
@@ -65,15 +66,41 @@ fun PairScreen(link: PairingLink?, onLinkConsumed: () -> Unit, onDone: () -> Uni
     var code by rememberSaveable { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    fun register(url: String, c: String) {
+        // App scope: the code is single-use, so the request must not die with this screen
+        // (e.g. when a deep link recreates it) after the server already accepted it.
+        graph.scope.launch {
+            error = pairWithServer(context, url, c).exceptionOrNull()?.let { pairingError(context, it, url) }
+            busy = false
+        }
+    }
+
+    // Android 17 silently blocks the home network without this permission; ask before the first request.
+    var waitingForLan by remember { mutableStateOf<Pair<String, String>?>(null) }
+    val lanPermission = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.RequestPermission(),
+    ) { ok ->
+        val (url, c) = waitingForLan ?: return@rememberLauncherForActivityResult
+        waitingForLan = null
+        if (ok) {
+            register(url, c)
+        } else {
+            error = LAN_DENIED
+            busy = false
+        }
+    }
+
     fun pair(url: String, c: String) {
         if (busy) return
         busy = true
         error = null
-        // App scope: the code is single-use, so the request must not die with this screen
-        // (e.g. when a deep link recreates it) after the server already accepted it.
         graph.scope.launch {
-            error = pairWithServer(context, url, c).exceptionOrNull()?.let(::pairingError)
-            busy = false
+            if (LocalNetwork.missingFor(context, url)) {
+                waitingForLan = url to c
+                lanPermission.launch(LocalNetwork.PERMISSION)
+            } else {
+                register(url, c)
+            }
         }
     }
 
@@ -233,6 +260,14 @@ suspend fun pairWithServer(context: Context, serverInput: String, code: String):
     if (graph.push.current() != null) graph.push.register(pairing.vapidKey)
     pairing
 }
+
+const val LAN_DENIED = "Ohne die Erlaubnis für das lokale Netzwerk erreicht die App deinen Server im Heimnetz nicht. " +
+    "Erlaube sie in den App-Einstellungen unter Berechtigungen."
+
+/** Like [pairingError], but explains a timeout that is really Android blocking the home network. */
+fun pairingError(context: Context, e: Throwable, serverUrl: String): String =
+    if (e is IOException && !LocalNetwork.granted(context) && LocalNetwork.looksLocal(serverUrl)) LAN_DENIED
+    else pairingError(e)
 
 fun pairingError(e: Throwable): String = when (e) {
     is ApiException -> if (e.code == 401) "Kopplungscode ungültig oder abgelaufen. Erzeuge in der Weboberfläche einen neuen." else e.message.orEmpty()

@@ -47,6 +47,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import io.github.johannso.claudecall.App
 import io.github.johannso.claudecall.data.AppSettings
+import io.github.johannso.claudecall.data.LocalNetwork
 import io.github.johannso.claudecall.push.Distributor
 
 const val NTFY_PACKAGE = "io.heckel.ntfy"
@@ -56,6 +57,7 @@ const val NTFY_FDROID = "https://f-droid.org/packages/io.heckel.ntfy/"
 data class SetupState(
     val notifications: Boolean,
     val microphone: Boolean,
+    val localNetwork: Boolean,
     val fullScreen: Boolean,
     val appBatteryFree: Boolean,
     val distributor: String?,
@@ -75,6 +77,7 @@ fun readSetup(context: Context): SetupState {
         notifications = graph.notifications.notificationsEnabled() &&
             (Build.VERSION.SDK_INT < 33 || context.granted(Manifest.permission.POST_NOTIFICATIONS)),
         microphone = context.granted(Manifest.permission.RECORD_AUDIO),
+        localNetwork = LocalNetwork.granted(context),
         fullScreen = graph.notifications.canUseFullScreenIntent(),
         appBatteryFree = pm.isIgnoringBatteryOptimizations(context.packageName),
         distributor = dist,
@@ -185,6 +188,16 @@ fun SetupChecklist(
                 action = "Erlauben" to { permissions.launch(arrayOf(Manifest.permission.RECORD_AUDIO)) },
             ),
         )
+        if (!setup.localNetwork && LocalNetwork.looksLocal(settings.pairing?.serverUrl)) {
+            add(
+                CheckItem(
+                    ok = false,
+                    title = "Lokales Netzwerk",
+                    detail = "Android 17 verlangt eine Erlaubnis, damit die App deinen Server im Heimnetz erreicht. Ohne sie kommen keine Anrufe durch.",
+                    action = "Erlauben" to { permissions.launch(arrayOf(LocalNetwork.PERMISSION)) },
+                ),
+            )
+        }
         add(
             CheckItem(
                 ok = setup.fullScreen,

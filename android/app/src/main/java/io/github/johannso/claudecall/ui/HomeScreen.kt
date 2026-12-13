@@ -83,7 +83,7 @@ fun HomeScreen(settings: AppSettings, onCalls: () -> Unit, onSettings: () -> Uni
     // Server status, refreshed on resume and when a push arrives (the server's push status changes then).
     LaunchedEffect(refreshTick, settings.lastPushReceivedAt, settings.pushEndpoint) {
         server = runCatching { ApiClient(pairing.serverUrl, pairing.token).me() }
-            .fold({ ServerState.Ok(it) }, { ServerState.Failed(pairingError(it)) })
+            .fold({ ServerState.Ok(it) }, { ServerState.Failed(pairingError(context, it, pairing.serverUrl)) })
     }
 
     Scaffold(

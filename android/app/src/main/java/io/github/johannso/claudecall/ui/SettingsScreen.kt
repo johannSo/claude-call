@@ -179,7 +179,7 @@ fun SettingsScreen(settings: AppSettings, onBack: () -> Unit, onUnpaired: () -> 
                                 editingServer = false
                                 snackbar.showSnackbar("Server erreichbar, Adresse gespeichert")
                             }
-                            .onFailure { error = pairingError(it) }
+                            .onFailure { error = pairingError(context, it, url) }
                     }
                 }) { Text("Prüfen und speichern") }
             },

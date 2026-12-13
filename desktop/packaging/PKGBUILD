@@ -1,6 +1,6 @@
 # Maintainer: johannSo
 pkgname=claude-call-desktop
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc='Desktop-App für Claude Call: Overlay bei Anrufen, Gespräch über Mikrofon und Lautsprecher'
 arch=(x86_64)
@@ -15,33 +15,32 @@ makedepends=(rust cargo pkgconf)
 # dbus-daemon für die D-Bus-Tests in check().
 checkdepends=(dbus)
 options=(!lto)
-# Eigenes Tag-Schema: `v*` sind Server-Releases (ohne Desktop-Release), `desktop-v*` die der Desktop-App.
-source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/desktop-v$pkgver.tar.gz")
-# Erst ausfüllen (`updpkgsums`), wenn das Tag `desktop-v$pkgver` existiert.
+# Ein gemeinsames Release-Tag `v*` für Server, Android- und Desktop-App.
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('SKIP')
 
 prepare() {
-  cd "$srcdir/claude-call-desktop-v$pkgver/desktop"
+  cd "$srcdir/claude-call-$pkgver/desktop"
   export RUSTUP_TOOLCHAIN=stable
   cargo fetch --locked --target "$CARCH-unknown-linux-gnu"
 }
 
 build() {
-  cd "$srcdir/claude-call-desktop-v$pkgver/desktop"
+  cd "$srcdir/claude-call-$pkgver/desktop"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
   cargo build --release --locked --frozen
 }
 
 check() {
-  cd "$srcdir/claude-call-desktop-v$pkgver/desktop"
+  cd "$srcdir/claude-call-$pkgver/desktop"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
   cargo test --release --locked --frozen --workspace
 }
 
 package() {
-  cd "$srcdir/claude-call-desktop-v$pkgver"
+  cd "$srcdir/claude-call-$pkgver"
   install -Dm755 desktop/target/release/claude-call "$pkgdir/usr/bin/claude-call"
   install -Dm644 desktop/packaging/dev.claudecall.Desktop.desktop \
     "$pkgdir/usr/share/applications/dev.claudecall.Desktop.desktop"

@@ -224,7 +224,7 @@ Gelesen: `internal/call`, `internal/api`, `internal/store`, `internal/push`, `in
 
 - **PNG-Abnahme beim Wechsel zu GTK4:** Statt Rune-PNGs gibt es Screenshots unter einem Wayland-Compositor ohne Bildschirm (`sway` headless mit `grim`). Das Abnahmekriterium „ein Bild pro Bildschirm und Zustand“ bleibt.
 - **Lizenz der App:** MIT, wie Rune. Dafür kommt eine `LICENSE`-Datei ins Repo, und das PKGBUILD trägt `license=('MIT')`.
-- **Paket:** Das PKGBUILD baut aus dem Quellcode und liegt im Repo unter `desktop/packaging/`, bei den anderen Dateien zur Verpackung (AppImage, `.desktop`-Datei, Icons, User-Unit). Es baut aus Tags `desktop-v*`; `v*` bleiben den Server-Releases. So linkt die App gegen das `webrtc-audio-processing` des Zielsystems, und `release.yml` braucht keinen Arch-Container. Ins AUR hochladen ist ein eigener Schritt von Hand.
+- **Paket:** Das PKGBUILD baut aus dem Quellcode und liegt im Repo unter `desktop/packaging/`, bei den anderen Dateien zur Verpackung (AppImage, `.desktop`-Datei, Icons, User-Unit). Es baut aus dem gemeinsamen Release-Tag `v*`, das auch Server und Android-App veröffentlicht. So linkt die App gegen das `webrtc-audio-processing` des Zielsystems, und `release.yml` braucht keinen Arch-Container. Ins AUR hochladen ist ein eigener Schritt von Hand.
 - **„Nicht stören“:** Woher der Zustand kommt (Quickshell, D-Bus oder Datei), klärt der Rune-Test in Schritt 1. „Nicht stören“ hat immer Vorrang, auch wenn kein Handy gekoppelt ist. Lässt sich der Zustand nicht lesen, entfällt die Funktion vorerst.
 
 ## Vereinbarungen aus Schritt 2 für den Desktop-Client

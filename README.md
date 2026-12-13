@@ -111,7 +111,7 @@ Alternativ ohne systemd: die `.desktop`-Datei nach `~/.config/autostart/` kopier
 
 ### Release
 
-Die Desktop-App hat eigene Tags: `git tag desktop-v0.1.0 && git push origin desktop-v0.1.0`. Der Server-Workflow läuft nur für `v*` und wird davon nicht ausgelöst. Danach im PKGBUILD `updpkgsums` ausführen.
+Server, Android-App und Desktop-App teilen sich ein Release-Tag (`git tag v0.2.0 && git push origin v0.2.0`). Der Workflow baut das Container-Image und die APK und legt das GitHub-Release an. Das AppImage (`desktop/packaging/build-appimage.sh`) kommt danach mit `gh release upload` dazu. Im PKGBUILD danach `pkgver` anheben und `updpkgsums` ausführen.
 
 ### Tastenkürzel und Kommandozeile
 

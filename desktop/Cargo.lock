@@ -775,7 +775,7 @@ dependencies = [
 
 [[package]]
 name = "cc-audio"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cc",
  "cpal",
@@ -789,7 +789,7 @@ dependencies = [
 
 [[package]]
 name = "cc-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "serde",
@@ -799,7 +799,7 @@ dependencies = [
 
 [[package]]
 name = "cc-net"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "cc-core",
@@ -906,7 +906,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "claude-call-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cc-audio",
  "cc-core",

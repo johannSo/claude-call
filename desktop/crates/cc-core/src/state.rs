@@ -66,6 +66,11 @@ pub enum Input {
     },
     Sleep,
     Wake,
+    /// Neu gekoppelt (neues Token): sofort mit neuer Generation verbinden, auch nach
+    /// `Unauthorized` oder `Removed`.
+    Paired,
+    /// Entkoppelt: Verbindung trennen, laufenden Anruf beenden, bis `Paired` nicht neu verbinden.
+    Unpaired,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -189,12 +194,16 @@ enum Call {
 enum Conn {
     Connecting,
     Connected,
-    Backoff { until: Instant },
+    Backoff {
+        until: Instant,
+    },
     Unauthorized,
     Outdated,
     Removed,
     Replaced,
     Sleeping,
+    /// Entkoppelt (`Input::Unpaired`); erst `Input::Paired` verbindet wieder.
+    Forgotten,
 }
 
 #[derive(Debug)]
@@ -294,6 +303,7 @@ impl Machine {
                 Conn::Removed => ConnState::Removed,
                 Conn::Replaced => ConnState::Replaced,
                 Conn::Sleeping => ConnState::Sleeping,
+                Conn::Forgotten => ConnState::Unpaired,
             }
         };
         let call = match &self.call {
@@ -402,7 +412,11 @@ impl Machine {
                 self.connected_at = None;
                 if !matches!(
                     self.conn,
-                    Conn::Unauthorized | Conn::Outdated | Conn::Removed | Conn::Replaced
+                    Conn::Unauthorized
+                        | Conn::Outdated
+                        | Conn::Removed
+                        | Conn::Replaced
+                        | Conn::Forgotten
                 ) {
                     self.conn = Conn::Sleeping;
                 }
@@ -412,7 +426,11 @@ impl Machine {
                 self.sleeping = false;
                 if !matches!(
                     self.conn,
-                    Conn::Unauthorized | Conn::Outdated | Conn::Removed | Conn::Replaced
+                    Conn::Unauthorized
+                        | Conn::Outdated
+                        | Conn::Removed
+                        | Conn::Replaced
+                        | Conn::Forgotten
                 ) {
                     self.unpaired = false;
                     self.backoff.reset();
@@ -424,6 +442,43 @@ impl Machine {
                         generation: self.generation,
                     });
                 }
+            }
+            Input::Paired => {
+                self.unpaired = false;
+                self.backoff.reset();
+                self.connected_at = None;
+                self.drop_ringing(&mut fx);
+                self.generation += 1;
+                if self.sleeping {
+                    // Nach dem Aufwachen verbindet `Wake`.
+                    self.conn = Conn::Sleeping;
+                } else {
+                    self.conn = Conn::Connecting;
+                    fx.push(Effect::Connect {
+                        generation: self.generation,
+                    });
+                }
+            }
+            Input::Unpaired => {
+                self.drop_ringing(&mut fx);
+                match std::mem::replace(&mut self.call, Call::Idle) {
+                    Call::Talking { .. } => {
+                        fx.push(Effect::SendHangup);
+                        fx.push(Effect::StopAudio);
+                        self.call = Call::Ended {
+                            text: "Entkoppelt".into(),
+                        };
+                    }
+                    Call::Accepting { call_id, .. } => {
+                        self.abandoned_accept = Some(call_id);
+                        fx.push(Effect::HideOverlay);
+                    }
+                    other => self.call = other,
+                }
+                self.generation += 1;
+                self.connected_at = None;
+                self.conn = Conn::Forgotten;
+                fx.push(Effect::Disconnect);
             }
             Input::Tick { now_utc } => self.tick(now, now_utc, &mut fx),
             Input::Event { ev, now_utc } => self.event(ev, now, now_utc, &mut fx),
@@ -1539,5 +1594,73 @@ mod tests {
             h.ringing("next", 100),
             vec![Effect::ShowOverlay, Effect::StartRingtone]
         );
+    }
+    #[test]
+    fn paired_reconnects_after_unauthorized() {
+        let mut h = H::new();
+        h.ringing(ID, 0);
+        h.m.handle(Input::Unauthorized, h.at(10));
+        assert_eq!(h.m.snapshot().conn, ConnState::Unauthorized);
+        let g = h.m.generation();
+        assert_eq!(
+            h.m.handle(Input::Paired, h.at(20)),
+            vec![Effect::Connect { generation: g + 1 }]
+        );
+        assert_eq!(h.m.snapshot().conn, ConnState::Connecting);
+        // Die alte Verbindung meldet sich nicht mehr.
+        h.m.handle(
+            Input::Disconnected {
+                generation: g,
+                stop: Some(StopReason::Removed),
+            },
+            h.at(30),
+        );
+        assert_eq!(h.m.snapshot().conn, ConnState::Connecting);
+    }
+
+    #[test]
+    fn paired_from_unpaired_start() {
+        let mut m = Machine::unpaired();
+        let t0 = Instant::now();
+        assert_eq!(m.snapshot().conn, ConnState::Unpaired);
+        assert_eq!(
+            m.handle(Input::Paired, t0),
+            vec![Effect::Connect { generation: 1 }]
+        );
+        assert_eq!(m.snapshot().conn, ConnState::Connecting);
+    }
+
+    #[test]
+    fn unpaired_disconnects_and_ends_call() {
+        let mut h = H::new();
+        h.accept_ok();
+        let g = h.m.generation();
+        assert_eq!(
+            h.m.handle(Input::Unpaired, h.at(100)),
+            vec![Effect::SendHangup, Effect::StopAudio, Effect::Disconnect]
+        );
+        let s = h.m.snapshot();
+        assert_eq!(s.conn, ConnState::Unpaired);
+        assert!(matches!(s.call, CallView::Ended { .. }));
+        // Meldungen der alten Verbindung zählen nicht mehr, Aufwachen verbindet nicht.
+        h.m.handle(Input::Connected { generation: g }, h.at(110));
+        assert_eq!(h.m.snapshot().conn, ConnState::Unpaired);
+        assert_eq!(h.m.handle(Input::Wake, h.at(120)), vec![]);
+        assert_eq!(h.tick(60_000, 0), vec![]);
+    }
+
+    #[test]
+    fn unpaired_while_ringing_hides_overlay() {
+        let mut h = H::new();
+        h.ringing(ID, 0);
+        assert_eq!(
+            h.m.handle(Input::Unpaired, h.at(10)),
+            vec![
+                Effect::HideOverlay,
+                Effect::StopRingtone,
+                Effect::Disconnect
+            ]
+        );
+        assert_eq!(h.m.snapshot().call, CallView::Idle);
     }
 }

@@ -12,3 +12,12 @@ chrono = { version = "0.4", default-features = false, features = ["serde", "cloc
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
+
+# Cargo übernimmt `[patch.crates-io]` nicht aus einer Git-Abhängigkeit: Runes Liste mit
+# derselben Revision (aus docs/superpowers/spikes/2026-12-13-rune/Cargo.toml).
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "d538fd2b95c5a71a66e140573a128b0529ec21d1" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "d538fd2b95c5a71a66e140573a128b0529ec21d1" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "d538fd2b95c5a71a66e140573a128b0529ec21d1" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "d538fd2b95c5a71a66e140573a128b0529ec21d1" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "d538fd2b95c5a71a66e140573a128b0529ec21d1" }

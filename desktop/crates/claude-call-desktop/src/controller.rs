@@ -11,11 +11,9 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-#[cfg(test)]
-use cc_audio::FakeBackend;
-use cc_audio::{AudioBackend, CallPipeline, CpalBackend, Ringtone};
+use cc_audio::{AudioBackend, CallPipeline, CpalBackend, FakeBackend, Ringtone, StreamInfo};
 use cc_core::config::Config;
-use cc_core::protocol::AudioServerMsg;
+use cc_core::protocol::{AudioServerMsg, CallDetail, CallRecord};
 use cc_core::state::{AcceptOutcome, CallView, ConnState, Effect, Input, Machine, Snapshot};
 use cc_net::NetError;
 use cc_net::audio_ws::{AudioIn, AudioTx};
@@ -41,6 +39,8 @@ const SECRET_SERVICE_GIVE_UP: Duration = Duration::from_secs(120);
 /// Höchstens so lange wartet das Beenden auf ein Auflegen per REST.
 const SHUTDOWN_HANGUP: Duration = Duration::from_secs(2);
 const WAIT_KEYRING: &str = "Warte auf Schlüsselbund …";
+/// So viele Anrufe zeigt der Verlauf.
+const HISTORY_LIMIT: u32 = 20;
 /// Opus-Frames zwischen Netz und Pipeline (je 20 ms, also gut 1 s).
 const FRAME_QUEUE: usize = 64;
 
@@ -60,9 +60,56 @@ pub enum Command {
     Hangup,
     ToggleMute,
     Show,
-    #[allow(dead_code)] // Tray-Menü „Testanruf“ (Task 8)
     TestCall,
+    /// Die letzten Anrufe laden (Antwort: [`Reply::History`]).
+    LoadHistory,
+    /// Einen Anruf mit Mitschrift laden (Antwort: [`Reply::CallDetail`]).
+    LoadCall(String),
+    /// Koppeln, ohne Neustart (Antwort: [`Reply::Paired`]).
+    Pair {
+        server_url: String,
+        code: String,
+    },
+    /// Entkoppeln: Gerät auf dem Server entfernen, Token löschen (Antwort: [`Reply::Unpaired`]).
+    Unpair,
+    /// Einstellungen übernehmen und speichern (Antwort: [`Reply::SettingsSaved`]).
+    SaveSettings(UserSettings),
     Quit,
+}
+
+/// Was die Einstellungen der Oberfläche ändern können.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UserSettings {
+    pub idle_timeout_secs: u64,
+    pub ringtone_volume: f32,
+    pub device_name: String,
+}
+
+/// Kopplung aus Sicht der Oberfläche.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Account {
+    Unpaired,
+    Paired {
+        server: String,
+    },
+    /// Ein Token ist (vielleicht) da, aber nicht lesbar, etwa „Schlüsselbund gesperrt“.
+    Blocked {
+        server: String,
+        issue: String,
+    },
+}
+
+/// Antworten auf Befehle der Oberfläche.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Reply {
+    History(Result<Vec<CallRecord>, String>),
+    /// Geboxt, weil die Mitschrift die Aufzählung sonst groß macht.
+    CallDetail(Result<Box<CallDetail>, String>),
+    /// `Ok` mit der Serveradresse.
+    Paired(Result<String, String>),
+    Unpaired,
+    SettingsSaved(Result<(), String>),
+    TestCall(Result<(), String>),
 }
 
 /// Die Oberfläche. Die Methoden laufen in der Controller-Schleife und dürfen nicht blockieren.
@@ -76,6 +123,10 @@ pub trait UiSink: Send {
     fn status(&self, _text: &str) {}
     /// Zweiter Start oder D-Bus `Show()`: Fenster nach vorn holen.
     fn show(&self) {}
+    /// Kopplung, nur bei Änderung.
+    fn account(&self, _account: &Account) {}
+    /// Antwort auf einen Befehl der Oberfläche.
+    fn reply(&self, _reply: Reply) {}
 }
 
 /// Sendeseite des Audio-WebSockets.
@@ -116,6 +167,94 @@ pub trait Net: Send + Sync {
     fn hangup(&self, call_id: &str) -> BoxFut<Result<(), NetError>>;
     fn test_call(&self) -> BoxFut<Result<(), NetError>>;
     fn connect_audio(&self, call_id: &str) -> BoxFut<Result<AudioLink, NetError>>;
+    /// Die letzten `limit` Anrufe dieses Geräts.
+    fn calls(&self, _limit: u32) -> BoxFut<Result<Vec<CallRecord>, NetError>> {
+        Box::pin(async { Err(NetError::Io("nicht unterstützt".into())) })
+    }
+    /// Ein Anruf mit Mitschrift.
+    fn call(&self, _id: &str) -> BoxFut<Result<CallDetail, NetError>> {
+        Box::pin(async { Err(NetError::Io("nicht unterstützt".into())) })
+    }
+    /// Entfernt dieses Gerät auf dem Server.
+    fn unpair(&self) -> BoxFut<Result<(), NetError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Ergebnis von [`Accounts::pair`]: vereinheitlichte Serveradresse und Anbindung.
+pub type PairResult = Result<(String, Arc<dyn Net>), String>;
+
+/// Koppeln, Token löschen, Einstellungen speichern (echt: [`SystemAccounts`]).
+pub trait Accounts: Send + Sync {
+    /// Koppelt mit dem Kopplungscode. `Ok` mit vereinheitlichter Serveradresse und Anbindung.
+    fn pair(&self, server_url: &str, code: &str, device_name: &str) -> BoxFut<PairResult>;
+    /// Löscht das Token für `server`.
+    fn forget(&self, server: &str) -> BoxFut<Result<(), String>>;
+    /// Schreibt die Einstellungen in die Konfiguration.
+    fn save(&self, settings: UserSettings) -> BoxFut<Result<(), String>>;
+}
+
+/// Token im Schlüsselbund (oder in der Token-Datei), Einstellungen in `config.toml`.
+pub struct SystemAccounts {
+    pub config_dir: PathBuf,
+    pub config_path: PathBuf,
+}
+
+impl Accounts for SystemAccounts {
+    fn pair(&self, server_url: &str, code: &str, device_name: &str) -> BoxFut<PairResult> {
+        let (dir, path) = (self.config_dir.clone(), self.config_path.clone());
+        let (server_url, code, name) = (
+            server_url.to_string(),
+            code.to_string(),
+            device_name.to_string(),
+        );
+        Box::pin(async move {
+            let server = normalize_server_url(&server_url)?;
+            let base = Url::parse(&server).map_err(|e| e.to_string())?;
+            let s = server.clone();
+            let store: Arc<dyn TokenStore> =
+                tokio::task::spawn_blocking(move || crate::secrets::open_store(&dir, &s).0)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .into();
+            pair(&server, &code, &name, Arc::clone(&store), &path).await?;
+            let token = tokio::task::spawn_blocking(move || store.get())
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| store_error_text(&e))?
+                .ok_or("Token nach dem Koppeln nicht lesbar")?;
+            Ok((server, Arc::new(HttpNet::new(base, token)) as Arc<dyn Net>))
+        })
+    }
+
+    fn forget(&self, server: &str) -> BoxFut<Result<(), String>> {
+        let (dir, server) = (self.config_dir.clone(), server.to_string());
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                crate::secrets::open_store(&dir, &server)
+                    .0
+                    .clear()
+                    .map_err(|e| store_error_text(&e))
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        })
+    }
+
+    fn save(&self, s: UserSettings) -> BoxFut<Result<(), String>> {
+        let path = self.config_path.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let mut cfg = Config::load(&path).map_err(|e| e.to_string())?;
+                cfg.idle_timeout_secs = s.idle_timeout_secs;
+                cfg.ringtone_volume = s.ringtone_volume.clamp(0.0, 1.0);
+                cfg.device_name = s.device_name;
+                cfg.save(&path).map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        })
+    }
 }
 
 /// Liefert die Audiogeräte: eins für das Gespräch, eins für den Klingelton.
@@ -136,14 +275,27 @@ impl AudioFactory for CpalAudio {
     }
 }
 
-/// Fake-Geräte (Tests, Ende-zu-Ende-Test).
-#[cfg(test)]
+/// Fake-Geräte (Tests, Ende-zu-Ende-Test, `CLAUDE_CALL_FAKE_AUDIO=1`): nichts wird gespielt
+/// oder aufgenommen.
 pub struct FakeAudio {
     pub call: FakeBackend,
     pub ringtone: FakeBackend,
 }
 
-#[cfg(test)]
+impl FakeAudio {
+    /// Stumme Geräte mit 48 kHz mono.
+    pub fn silent() -> FakeAudio {
+        let mono = StreamInfo {
+            rate: 48_000,
+            channels: 1,
+        };
+        FakeAudio {
+            call: FakeBackend::new(mono, mono),
+            ringtone: FakeBackend::new(mono, mono),
+        }
+    }
+}
+
 impl AudioFactory for FakeAudio {
     fn call_backend(&self) -> Box<dyn AudioBackend> {
         Box::new(self.call.clone())
@@ -253,6 +405,21 @@ fn creds_from(
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub ringtone_volume: f32,
+    /// Die Serveradresse aus der Konfiguration (für Kopplung und Entkoppeln).
+    pub server_url: Option<String>,
+    /// Name beim Koppeln.
+    pub device_name: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        let c = Config::default();
+        Settings {
+            ringtone_volume: c.ringtone_volume,
+            server_url: None,
+            device_name: c.device_name,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -404,6 +571,8 @@ enum Internal {
         seq: u64,
     },
     Token(Result<Option<String>, StoreError>),
+    Paired(PairResult),
+    Reply(Reply),
     /// Ergebnis einer Anfrage an den Secret Service: der Speicher und sein erstes `get`,
     /// oder `None`, wenn er (noch) nicht antwortet.
     Probe(Option<(Arc<dyn TokenStore>, TokenResult)>),
@@ -441,6 +610,9 @@ pub struct Controller {
     machine: Machine,
     settings: Settings,
     ui: Box<dyn UiSink>,
+    accounts: Option<Arc<dyn Accounts>>,
+    idle_hook: Option<Box<dyn Fn(u64) + Send>>,
+    last_account: Option<Account>,
     audio: Arc<dyn AudioFactory>,
     net: Option<Arc<dyn Net>>,
     pending: Option<PendingStore>,
@@ -510,6 +682,9 @@ impl Controller {
             machine,
             settings,
             ui,
+            accounts: None,
+            idle_hook: None,
+            last_account: None,
             ringtone: RingtonePlayer::new(Arc::clone(&audio)),
             audio,
             net,
@@ -528,6 +703,18 @@ impl Controller {
             stopping: Vec::new(),
             hangups: Vec::new(),
         }
+    }
+
+    /// Koppeln, Entkoppeln und Speichern der Einstellungen über `accounts`.
+    pub fn with_accounts(mut self, accounts: Arc<dyn Accounts>) -> Self {
+        self.accounts = Some(accounts);
+        self
+    }
+
+    /// Wird mit dem neuen Idle-Timeout (in Sekunden) gerufen, wenn die Einstellungen sich ändern.
+    pub fn on_idle_timeout(mut self, f: impl Fn(u64) + Send + 'static) -> Self {
+        self.idle_hook = Some(Box::new(f));
+        self
     }
 
     /// Läuft bis `Command::Quit` (oder bis alle `ControlHandle`s weg sind).
@@ -609,18 +796,131 @@ impl Controller {
                 }
             }
             Command::Show => self.ui.show(),
-            Command::TestCall => match &self.net {
-                Some(net) => {
-                    let fut = net.test_call();
-                    tokio::spawn(async move {
-                        if let Err(e) = fut.await {
-                            tracing::warn!("Testanruf: {e}");
-                        }
-                    });
+            Command::TestCall => {
+                let fut = self.net.as_ref().map(|n| n.test_call());
+                self.answer(async move {
+                    let r = match fut {
+                        Some(f) => f.await.map_err(|e| e.to_string()),
+                        None => Err("Nicht gekoppelt".to_string()),
+                    };
+                    if let Err(e) = &r {
+                        tracing::warn!("Testanruf: {e}");
+                    }
+                    Reply::TestCall(r)
+                });
+            }
+            Command::LoadHistory => {
+                let fut = self.net.as_ref().map(|n| n.calls(HISTORY_LIMIT));
+                self.answer(async move {
+                    Reply::History(match fut {
+                        Some(f) => f.await.map_err(|e| e.to_string()),
+                        None => Err("Nicht gekoppelt".into()),
+                    })
+                });
+            }
+            Command::LoadCall(id) => {
+                let fut = self.net.as_ref().map(|n| n.call(&id));
+                self.answer(async move {
+                    Reply::CallDetail(match fut {
+                        Some(f) => f.await.map(Box::new).map_err(|e| e.to_string()),
+                        None => Err("Nicht gekoppelt".into()),
+                    })
+                });
+            }
+            Command::Pair { server_url, code } => {
+                let Some(acc) = &self.accounts else {
+                    self.ui
+                        .reply(Reply::Paired(Err("Koppeln ist hier nicht möglich".into())));
+                    return;
+                };
+                let fut = acc.pair(&server_url, &code, &self.settings.device_name);
+                let tx = self.internal_tx.clone();
+                tokio::spawn(async move {
+                    let _ = tx.send(Internal::Paired(fut.await));
+                });
+            }
+            Command::Unpair => self.unpair(),
+            Command::SaveSettings(s) => {
+                self.settings.ringtone_volume = s.ringtone_volume.clamp(0.0, 1.0);
+                self.settings.device_name = s.device_name.clone();
+                if let Some(f) = &self.idle_hook {
+                    f(s.idle_timeout_secs);
                 }
-                None => tracing::warn!("Testanruf: nicht gekoppelt"),
-            },
+                let fut = self.accounts.as_ref().map(|a| a.save(s));
+                self.answer(async move {
+                    Reply::SettingsSaved(match fut {
+                        Some(f) => f.await,
+                        None => Ok(()),
+                    })
+                });
+            }
             Command::Quit => {}
+        }
+    }
+
+    /// Führt `fut` als eigenen Task aus und gibt die Antwort an die Oberfläche.
+    fn answer(&self, fut: impl Future<Output = Reply> + Send + 'static) {
+        let tx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            let _ = tx.send(Internal::Reply(fut.await));
+        });
+    }
+
+    fn paired(&mut self, r: PairResult) {
+        match r {
+            Ok((server, net)) => {
+                tracing::info!("Gekoppelt mit {server}");
+                self.pending = None;
+                self.store_issue = None;
+                self.net = Some(net);
+                self.settings.server_url = Some(server.clone());
+                self.input(Input::Paired);
+                self.ui.reply(Reply::Paired(Ok(server)));
+            }
+            Err(e) => {
+                tracing::warn!("Koppeln: {e}");
+                self.ui.reply(Reply::Paired(Err(e)));
+            }
+        }
+    }
+
+    fn unpair(&mut self) {
+        tracing::info!("Entkoppeln");
+        // Zuerst die Maschine: ein laufendes Gespräch legt noch mit dem alten Token auf.
+        self.input(Input::Unpaired);
+        if let Some(net) = self.net.take() {
+            let fut = net.unpair();
+            tokio::spawn(async move {
+                if let Err(e) = fut.await {
+                    tracing::warn!("Entkoppeln auf dem Server: {e}");
+                }
+            });
+        }
+        self.pending = None;
+        self.store_issue = None;
+        let forget = match (&self.accounts, &self.settings.server_url) {
+            (Some(a), Some(server)) => Some(a.forget(server)),
+            _ => None,
+        };
+        self.answer(async move {
+            if let Some(f) = forget
+                && let Err(e) = f.await
+            {
+                tracing::warn!("Token nicht gelöscht: {e}");
+            }
+            Reply::Unpaired
+        });
+    }
+
+    fn account(&self) -> Account {
+        let server = self.settings.server_url.clone().unwrap_or_default();
+        match (&self.net, &self.store_issue) {
+            (Some(_), _) => Account::Paired { server },
+            (None, Some(issue)) => Account::Blocked {
+                server,
+                issue: issue.clone(),
+            },
+            (None, None) => Account::Unpaired,
         }
     }
 
@@ -697,6 +997,11 @@ impl Controller {
             status.send_replace(text.clone());
             self.last_status = text;
         }
+        let account = self.account();
+        if self.last_account.as_ref() != Some(&account) {
+            self.ui.account(&account);
+            self.last_account = Some(account);
+        }
     }
 
     fn internal(&mut self, m: Internal) {
@@ -751,6 +1056,8 @@ impl Controller {
                 }
             }
             Internal::Token(r) => self.token_loaded(r),
+            Internal::Paired(r) => self.paired(r),
+            Internal::Reply(r) => self.ui.reply(r),
             Internal::Probe(found) => {
                 let Some(p) = &mut self.pending else { return };
                 match found {
@@ -1087,6 +1394,21 @@ impl Net for HttpNet {
         Box::pin(async move { rest.test_call().await })
     }
 
+    fn calls(&self, limit: u32) -> BoxFut<Result<Vec<CallRecord>, NetError>> {
+        let rest = self.rest.clone();
+        Box::pin(async move { rest.calls(limit).await })
+    }
+
+    fn call(&self, id: &str) -> BoxFut<Result<CallDetail, NetError>> {
+        let (rest, id) = (self.rest.clone(), id.to_string());
+        Box::pin(async move { rest.call(&id).await })
+    }
+
+    fn unpair(&self) -> BoxFut<Result<(), NetError>> {
+        let rest = self.rest.clone();
+        Box::pin(async move { rest.unpair().await })
+    }
+
     fn connect_audio(&self, call_id: &str) -> BoxFut<Result<AudioLink, NetError>> {
         let (base, token, id) = (
             self.rest.base.clone(),
@@ -1286,7 +1608,6 @@ impl RingtonePlayer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cc_audio::StreamInfo;
     use cc_core::protocol::ServerEvent;
     use std::sync::Mutex;
 
@@ -1337,6 +1658,7 @@ mod tests {
         audio: Vec<String>,
         /// Werte, die `run_events` im Presence-Watch gesehen hat.
         presence: Vec<(bool, bool)>,
+        unpair: usize,
     }
 
     struct FakeNet {
@@ -1390,6 +1712,19 @@ mod tests {
         fn test_call(&self) -> BoxFut<Result<(), NetError>> {
             Box::pin(async { Ok(()) })
         }
+        fn calls(&self, limit: u32) -> BoxFut<Result<Vec<CallRecord>, NetError>> {
+            let rec: CallRecord = serde_json::from_value(serde_json::json!({
+                "id": format!("c-{limit}"), "source": "mcp", "reason": "Build fertig",
+                "status": "ended", "end_reason": "user_hung_up",
+                "created_at": "2026-12-13T10:00:00Z"
+            }))
+            .unwrap();
+            Box::pin(async move { Ok(vec![rec]) })
+        }
+        fn unpair(&self) -> BoxFut<Result<(), NetError>> {
+            self.calls.lock().unwrap().unpair += 1;
+            Box::pin(async { Ok(()) })
+        }
         fn connect_audio(&self, call_id: &str) -> BoxFut<Result<AudioLink, NetError>> {
             self.calls.lock().unwrap().audio.push(call_id.into());
             let (to_client, rx) = mpsc::channel(64);
@@ -1438,6 +1773,47 @@ mod tests {
         fn status(&self, text: &str) {
             self.log.lock().unwrap().push(format!("status:{text}"));
         }
+        fn account(&self, a: &Account) {
+            self.log.lock().unwrap().push(format!("account:{a:?}"));
+        }
+        fn reply(&self, r: Reply) {
+            let line = match r {
+                Reply::History(Ok(c)) => format!("history:{}", c.len()),
+                Reply::Paired(Ok(s)) => format!("paired:{s}"),
+                Reply::SettingsSaved(r) => format!("saved:{r:?}"),
+                other => format!("{other:?}"),
+            };
+            self.log.lock().unwrap().push(line);
+        }
+    }
+
+    /// Koppelt immer mit `net`; merkt sich, was gelöscht und gespeichert wurde.
+    struct FakeAccounts {
+        net: Arc<FakeNet>,
+        log: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Accounts for FakeAccounts {
+        fn pair(&self, server_url: &str, code: &str, name: &str) -> BoxFut<PairResult> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("pair:{server_url}:{code}:{name}"));
+            let net = Arc::clone(&self.net) as Arc<dyn Net>;
+            let server = server_url.trim_end_matches('/').to_string();
+            Box::pin(async move { Ok((server, net)) })
+        }
+        fn forget(&self, server: &str) -> BoxFut<Result<(), String>> {
+            self.log.lock().unwrap().push(format!("forget:{server}"));
+            Box::pin(async { Ok(()) })
+        }
+        fn save(&self, s: UserSettings) -> BoxFut<Result<(), String>> {
+            self.log.lock().unwrap().push(format!(
+                "save:{}:{}:{}",
+                s.idle_timeout_secs, s.ringtone_volume, s.device_name
+            ));
+            Box::pin(async { Ok(()) })
+        }
     }
 
     struct Rig {
@@ -1479,6 +1855,16 @@ mod tests {
         conns: mpsc::UnboundedReceiver<FakeConn>,
         audios: mpsc::UnboundedReceiver<FakeAudioConn>,
     ) -> Rig {
+        rig_full(creds, calls, conns, audios, None)
+    }
+
+    fn rig_full(
+        creds: Creds,
+        calls: Arc<Mutex<Calls>>,
+        conns: mpsc::UnboundedReceiver<FakeConn>,
+        audios: mpsc::UnboundedReceiver<FakeAudioConn>,
+        accounts: Option<Arc<FakeAccounts>>,
+    ) -> Rig {
         let (inlets, ports) = channels();
         let ui = FakeUi::default();
         let call_dev = FakeBackend::new(MONO48, MONO48);
@@ -1490,12 +1876,18 @@ mod tests {
         let ctl = Controller::new(
             Settings {
                 ringtone_volume: 0.5,
+                server_url: Some("http://srv".into()),
+                device_name: "Testgerät".into(),
             },
             creds,
             audio,
             Box::new(ui.clone()),
             ports,
         );
+        let ctl = match accounts {
+            Some(a) => ctl.with_accounts(a),
+            None => ctl,
+        };
         Rig {
             inlets,
             conns,
@@ -2022,6 +2414,99 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(300)).await;
         assert_eq!(f.probes.load(std::sync::atomic::Ordering::SeqCst), probes);
         assert_eq!(r.calls.lock().unwrap().events, 0);
+    }
+
+    #[tokio::test]
+    async fn controller_pair_connects_without_restart() {
+        let (net, calls, conns, audios) = fake_net(Ok(()));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let accounts = Arc::new(FakeAccounts {
+            net,
+            log: Arc::clone(&log),
+        });
+        let mut r = rig_full(Creds::Missing, calls, conns, audios, Some(accounts));
+        r.status("Nicht gekoppelt").await;
+        assert!(r.logged("account:Unpaired"));
+        r.ctl().send(Command::Pair {
+            server_url: "http://neu.example/".into(),
+            code: "ABC123".into(),
+        });
+        r.connected().await;
+        assert!(r.logged("paired:http://neu.example"));
+        assert!(r.logged(r#"account:Paired { server: "http://neu.example" }"#));
+        assert_eq!(
+            log.lock().unwrap().as_slice(),
+            ["pair:http://neu.example/:ABC123:Testgerät"]
+        );
+    }
+
+    #[tokio::test]
+    async fn controller_unpair_disconnects_and_forgets() {
+        let (net, calls, conns, audios) = fake_net(Ok(()));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let accounts = Arc::new(FakeAccounts {
+            net: Arc::clone(&net),
+            log: Arc::clone(&log),
+        });
+        let mut r = rig_full(
+            Creds::Ready(net),
+            Arc::clone(&calls),
+            conns,
+            audios,
+            Some(accounts),
+        );
+        r.connected().await;
+        r.ctl().send(Command::Unpair);
+        r.status("Nicht gekoppelt").await;
+        until("Antwort", || r.logged("Unpaired")).await;
+        assert!(r.logged("account:Unpaired"));
+        assert_eq!(calls.lock().unwrap().unpair, 1);
+        assert_eq!(log.lock().unwrap().as_slice(), ["forget:http://srv"]);
+        // Kein Neuverbinden, auch nicht nach dem Aufwachen.
+        r.inlets.sleep.send(false).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(r.conns.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn controller_history_and_settings_reply() {
+        let (net, calls, conns, audios) = fake_net(Ok(()));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let accounts = Arc::new(FakeAccounts {
+            net: Arc::clone(&net),
+            log: Arc::clone(&log),
+        });
+        let (inlets, ports) = channels();
+        let ui = FakeUi::default();
+        let idle = Arc::new(Mutex::new(Vec::new()));
+        let idle_seen = Arc::clone(&idle);
+        let ctl = Controller::new(
+            Settings::default(),
+            Creds::Ready(net),
+            Arc::new(FakeAudio {
+                call: FakeBackend::new(MONO48, MONO48),
+                ringtone: FakeBackend::new(MONO48, MONO48),
+            }),
+            Box::new(ui.clone()),
+            ports,
+        )
+        .with_accounts(accounts)
+        .on_idle_timeout(move |s| idle_seen.lock().unwrap().push(s));
+        let task = tokio::spawn(ctl.run());
+        let has = |what: &str| ui.log.lock().unwrap().iter().any(|l| l == what);
+        inlets.control.send(Command::LoadHistory);
+        until("Verlauf", || has("history:1")).await;
+        inlets.control.send(Command::SaveSettings(UserSettings {
+            idle_timeout_secs: 300,
+            ringtone_volume: 0.25,
+            device_name: "Laptop".into(),
+        }));
+        until("Gespeichert", || has("saved:Ok(())")).await;
+        assert_eq!(idle.lock().unwrap().as_slice(), [300]);
+        assert_eq!(log.lock().unwrap().as_slice(), ["save:300:0.25:Laptop"]);
+        drop((calls, conns, audios));
+        inlets.control.send(Command::Quit);
+        task.await.unwrap();
     }
 
     #[test]

@@ -250,6 +250,7 @@ async fn e2e_echo_bot() {
     let ctl = Controller::new(
         Settings {
             ringtone_volume: 0.5,
+            ..Settings::default()
         },
         Creds::Ready(net),
         audio,

@@ -1,4 +1,5 @@
 //! Kommandozeile: `claude-call [--headless] [accept|decline|hangup|mute|status|pair]`.
+//! Ohne Unterbefehl startet die Oberfläche, mit `--headless` nur der Controller mit Log.
 
 use clap::{Parser, Subcommand};
 
@@ -23,6 +24,13 @@ pub enum Command {
         server_url: String,
         /// Kopplungscode aus der Admin-Oberfläche
         code: String,
+    },
+    /// Bilder und Elementbaum ohne Bildschirm (Runes Werkzeuge: --snap, --tree, --scene,
+    /// --window, --theme, --script)
+    #[command(hide = true)]
+    Render {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
     },
 }
 
@@ -83,5 +91,29 @@ mod tests {
         assert!(c.headless);
         assert_eq!(c.command, None);
         assert!(Cli::try_parse_from(["claude-call", "pair", "https://x.example"]).is_err());
+    }
+
+    #[test]
+    fn cli_passes_render_args_through() {
+        let c = Cli::try_parse_from([
+            "claude-call",
+            "render",
+            "--snap",
+            "a.png",
+            "--scene",
+            "call-speaking",
+        ])
+        .unwrap();
+        assert_eq!(
+            c.command,
+            Some(Command::Render {
+                args: vec![
+                    "--snap".into(),
+                    "a.png".into(),
+                    "--scene".into(),
+                    "call-speaking".into()
+                ]
+            })
+        );
     }
 }

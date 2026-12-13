@@ -161,6 +161,13 @@ impl Rest {
         Ok(resp.json().await?)
     }
 
+    /// Entkoppelt dieses Gerät auf dem Server (`DELETE /api/v1/devices/me`).
+    pub async fn unpair(&self) -> Result<(), NetError> {
+        self.send(Method::DELETE, "/api/v1/devices/me", None)
+            .await
+            .map(|_| ())
+    }
+
     pub async fn me(&self) -> Result<Device, NetError> {
         Ok(self
             .send(Method::GET, "/api/v1/devices/me", None)

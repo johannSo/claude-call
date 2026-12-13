@@ -5,7 +5,7 @@ use axum::extract::ws::{CloseFrame, Message as WsMsg, WebSocket, WebSocketUpgrad
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use cc_core::protocol::{AudioServerMsg, CancelWhy, ServerEvent, StopReason};
 use cc_core::state::AcceptOutcome;
 use cc_net::audio_ws::{AudioIn, connect_audio};
@@ -51,6 +51,15 @@ async fn register(State(s): State<Srv>, h: HeaderMap, body: String) -> Response 
         axum::Json(json!({"device_id":"d1","kind":"desktop","device_token":"tok123","name":"Laptop","vapid_public_key":"k","server_url":"http://x"})),
     )
         .into_response()
+}
+
+async fn unpair(State(s): State<Srv>, h: HeaderMap) -> Response {
+    let _ = s.seen.send(Seen::Http {
+        path: "unpair".into(),
+        headers: h,
+        body: Value::Null,
+    });
+    axum::Json(json!({"ok": true})).into_response()
 }
 
 async fn accept(State(s): State<Srv>, Path(id): Path<String>, h: HeaderMap) -> Response {
@@ -155,6 +164,7 @@ async fn start() -> (Url, mpsc::UnboundedReceiver<Seen>) {
     let (tx, rx) = mpsc::unbounded_channel();
     let app = Router::new()
         .route("/api/v1/devices/register", post(register))
+        .route("/api/v1/devices/me", delete(unpair))
         .route("/api/v1/devices/me/calls/:id/accept", post(accept))
         .route("/api/v1/devices/me/events", get(events))
         .route("/api/v1/devices/me/calls/:id/audio", get(audio))
@@ -196,6 +206,17 @@ async fn register_sends_kind_desktop() {
         json!({"code":"ABC123","name":"Laptop","kind":"desktop"})
     );
     assert_eq!(headers["x-requested-with"], "claude-call");
+}
+
+#[tokio::test]
+async fn unpair_deletes_me() {
+    let (base, mut seen) = start().await;
+    Rest::new(base, Some("tok".into())).unpair().await.unwrap();
+    let Seen::Http { path, headers, .. } = next_seen(&mut seen).await else {
+        panic!()
+    };
+    assert_eq!(path, "unpair");
+    assert_eq!(headers["authorization"], "Bearer tok");
 }
 
 #[tokio::test]

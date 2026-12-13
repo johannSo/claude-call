@@ -22,7 +22,6 @@ pub enum StoreKind {
 pub trait TokenStore: Send + Sync {
     fn get(&self) -> Result<Option<String>, StoreError>;
     fn set(&self, t: &str) -> Result<(), StoreError>;
-    #[allow(dead_code)] // „Entkoppeln“ in den Einstellungen (Task 8)
     fn clear(&self) -> Result<(), StoreError>;
 }
 

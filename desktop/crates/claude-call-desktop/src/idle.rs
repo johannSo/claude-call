@@ -11,7 +11,6 @@ use wayland_protocols::ext::idle_notify::v1::client::{
 };
 
 enum Msg {
-    #[allow(dead_code)] // Einstellungen der Oberfläche (Task 8)
     Timeout(u32),
     Stop,
 }
@@ -29,7 +28,6 @@ pub struct IdleHandle {
 
 impl IdleHandle {
     /// Legt die Benachrichtigung mit neuem Timeout neu an.
-    #[allow(dead_code)] // Einstellungen der Oberfläche (Task 8)
     pub fn set_timeout(&self, ms: u32) {
         if let Some(l) = &self.live
             && l.tx.send(Msg::Timeout(ms)).is_ok()

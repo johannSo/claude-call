@@ -1,0 +1,366 @@
+//! Ansichtstests über Runes Headless-Runtime: Elementbaum nach Schlüsseln und Texten.
+
+use std::sync::{Arc, Mutex};
+
+use cc_core::config::Config;
+use cc_core::protocol::CallRecord;
+use rune::{App, AppSpec, ElementInfo, Env, Key, KeyEvent, Mods, Runtime};
+
+use super::call_window::{CallPhase, CallVm, Line};
+use super::history::{HistoryRow, end_reason_text};
+use super::overlay::{self, Incoming};
+use super::{Act, Main, Page, WINDOW_SIZE, main_key, main_view};
+use crate::controller::Command;
+
+/// Merkt sich alle Befehle der Oberfläche.
+fn recorder() -> (Act, Arc<Mutex<Vec<Command>>>) {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let l = Arc::clone(&log);
+    (Arc::new(move |c| l.lock().unwrap().push(c)), log)
+}
+
+fn texts(els: &[ElementInfo]) -> Vec<String> {
+    els.iter().filter_map(|e| e.text.clone()).collect()
+}
+
+/// Nach Schlüssel (`"accept"`) oder Schlüsselpfad (`"line-0/who"`): das letzte Glied ist
+/// das Element, die anderen kommen der Reihe nach im Pfad vor.
+fn by_key<'a>(els: &'a [ElementInfo], key: &str) -> Option<&'a ElementInfo> {
+    let want: Vec<&str> = key.split('/').collect();
+    els.iter().find(|e| {
+        let path: Vec<&str> = e.path.split('/').collect();
+        if e.exiting || path.last() != want.last() {
+            return false;
+        }
+        let mut rest = path[..path.len() - 1].iter();
+        want[..want.len() - 1].iter().all(|w| rest.any(|p| p == w))
+    })
+}
+
+fn text_of(els: &[ElementInfo], key: &str) -> String {
+    by_key(els, key)
+        .and_then(|e| e.text.clone())
+        .unwrap_or_else(|| panic!("kein Text unter {key:?}; Texte: {:?}", texts(els)))
+}
+
+fn key(k: Key) -> KeyEvent {
+    KeyEvent {
+        key: k,
+        mods: Mods::NONE,
+    }
+}
+
+fn overlay_runtime(note: Option<&str>) -> (Runtime<Incoming>, Arc<Mutex<Vec<Command>>>) {
+    let (act, log) = recorder();
+    let note = note.map(str::to_string);
+    let spec = AppSpec {
+        on_key: Some(overlay::on_key),
+        ..AppSpec::new("Overlay", overlay::SIZE, || unreachable!(), overlay::view)
+    };
+    let app = App::new_with(spec, move || Incoming {
+        reason: "Build ist fertig, soll ich deployen?".into(),
+        note,
+        act,
+    });
+    let mut rt = app.headless_runtime(overlay::SIZE, Env::new(true, 1.0));
+    rt.frame(0.0);
+    (rt, log)
+}
+
+#[test]
+fn overlay_has_accept_decline_keys() {
+    let (mut rt, log) = overlay_runtime(None);
+    let els = rt.elements();
+    assert_eq!(text_of(&els, "headline"), "Claude ruft an");
+    assert_eq!(
+        text_of(&els, "reason"),
+        "Build ist fertig, soll ich deployen?"
+    );
+    assert_eq!(text_of(&els, "hint"), "Enter = annehmen · Esc = ablehnen");
+    let accept = by_key(&els, "accept").expect("Knopf annehmen");
+    let decline = by_key(&els, "decline").expect("Knopf ablehnen");
+    assert_eq!(accept.label.as_deref(), Some("Annehmen"));
+    assert_eq!(decline.label.as_deref(), Some("Ablehnen"));
+    // „Ablehnen“ links, „Annehmen“ rechts.
+    assert!(decline.rect[0] < accept.rect[0]);
+
+    // Enter nimmt per Taste an (die 500-ms-Sperre prüft die Zustandsmaschine), Esc lehnt ab.
+    rt.key(key(Key::Enter));
+    rt.frame(1.0 / 60.0);
+    rt.key(key(Key::Escape));
+    rt.frame(1.0 / 60.0);
+    rt.click("accept");
+    rt.click("decline");
+    assert_eq!(
+        log.lock().unwrap().as_slice(),
+        [
+            Command::Accept { via_key: true },
+            Command::Decline,
+            Command::Accept { via_key: false },
+            Command::Decline,
+        ]
+    );
+}
+
+#[test]
+fn overlay_elsewhere_shows_note_without_buttons() {
+    let (rt, _log) = overlay_runtime(Some("Auf anderem Gerät angenommen"));
+    let els = rt.elements();
+    assert_eq!(text_of(&els, "note"), "Auf anderem Gerät angenommen");
+    assert!(by_key(&els, "accept").is_none());
+    assert!(by_key(&els, "decline").is_none());
+}
+
+fn main_runtime(setup: impl FnOnce(&mut Main)) -> (Runtime<Main>, Arc<Mutex<Vec<Command>>>) {
+    let (act, log) = recorder();
+    let mut m = Main::new(&Config::default(), act);
+    setup(&mut m);
+    let spec = AppSpec {
+        on_key: Some(main_key),
+        ..AppSpec::new("Claude Call", WINDOW_SIZE, || unreachable!(), main_view)
+    };
+    let mut rt = App::new_with(spec, move || m).headless_runtime(WINDOW_SIZE, Env::new(false, 1.0));
+    rt.frame(0.0);
+    (rt, log)
+}
+
+fn line(claude: bool, text: &str, interrupted: bool, partial: bool) -> Line {
+    Line {
+        claude,
+        text: text.into(),
+        interrupted,
+        partial,
+    }
+}
+
+#[test]
+fn call_window_shows_transcript_lines() {
+    let (mut rt, log) = main_runtime(|m| {
+        m.page = Page::Call;
+        m.call = CallVm {
+            phase: CallPhase::Speaking,
+            reason: "Build fertig".into(),
+            started: None,
+            secs: 83,
+            muted: false,
+            lines: vec![
+                line(true, "Der Build ist durch.", false, false),
+                line(false, "Super, deploy ihn.", false, false),
+                line(true, "Ich starte den", true, false),
+                line(false, "Und dan", false, true),
+            ],
+        };
+    });
+    let els = rt.elements();
+    assert_eq!(text_of(&els, "call-state"), "Claude spricht");
+    assert_eq!(text_of(&els, "call-duration"), "1:23");
+    assert_eq!(text_of(&els, "line-0/who"), "Claude");
+    assert_eq!(text_of(&els, "line-0/text"), "Der Build ist durch.");
+    assert_eq!(text_of(&els, "line-1/who"), "Du");
+    assert_eq!(text_of(&els, "line-1/text"), "Super, deploy ihn.");
+    assert_eq!(text_of(&els, "line-2/text"), "Ich starte den …");
+    assert_eq!(text_of(&els, "line-2/mark"), "unterbrochen");
+    assert!(by_key(&els, "line-1/mark").is_none());
+    assert_eq!(text_of(&els, "line-3/text"), "Und dan …");
+    assert_eq!(
+        by_key(&els, "mute").unwrap().label.as_deref(),
+        Some("Stumm")
+    );
+    assert_eq!(
+        by_key(&els, "hangup").unwrap().label.as_deref(),
+        Some("Auflegen")
+    );
+
+    rt.click("mute");
+    rt.click("hangup");
+    assert_eq!(
+        log.lock().unwrap().as_slice(),
+        [Command::ToggleMute, Command::Hangup]
+    );
+}
+
+#[test]
+fn call_window_muted_and_ctrl_w() {
+    let (mut rt, _log) = main_runtime(|m| {
+        m.call.phase = CallPhase::Listening;
+        m.call.muted = true;
+    });
+    let els = rt.elements();
+    assert_eq!(text_of(&els, "call-state"), "Claude hört zu");
+    assert_eq!(
+        by_key(&els, "mute").unwrap().label.as_deref(),
+        Some("Ton an")
+    );
+    assert_eq!(text_of(&els, "muted-badge"), "Stumm");
+    // Strg+W schließt nur das Fenster (das Gespräch läuft im Controller weiter).
+    rt.key(KeyEvent {
+        key: Key::Command('w'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::NONE
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.take_shell_request(), Some(rune::Shell::Close));
+}
+
+fn record(status: &str, end: Option<&str>) -> CallRecord {
+    serde_json::from_value(serde_json::json!({
+        "id": "c1",
+        "source": "mcp",
+        "reason": "Build fertig",
+        "status": status,
+        "end_reason": end,
+        "answered_by_name": "Laptop",
+        "created_at": "2026-12-13T13:05:00Z",
+        "answered_at": "2026-12-13T13:05:10Z",
+        "ended_at": "2026-12-13T13:06:33Z"
+    }))
+    .unwrap()
+}
+
+#[test]
+fn history_maps_end_reasons() {
+    let cases = [
+        ("answered_elsewhere", "Auf anderem Gerät angenommen"),
+        ("timeout", "Nicht angenommen"),
+        ("no_answer", "Nicht angenommen"),
+        ("missed", "Nicht angenommen"),
+        ("declined", "Abgelehnt"),
+        ("user_hung_up", "Du hast aufgelegt"),
+        ("assistant_hung_up", "Claude hat aufgelegt"),
+        ("caller_hung_up", "Claude hat aufgelegt"),
+        ("connection_lost", "Verbindung verloren"),
+        ("orphaned", "Claude war nicht mehr erreichbar"),
+        ("admin_hung_up", "In der Weboberfläche beendet"),
+        ("server_shutdown", "Server wurde beendet"),
+        ("server_restart", "Server wurde beendet"),
+        ("push_failed", "Push fehlgeschlagen"),
+        ("call_gone", "Anruf ist bereits beendet"),
+        ("unauthorized", "Gerät ist nicht mehr gekoppelt"),
+        ("irgendwas", "Anruf beendet"),
+    ];
+    for (reason, want) in cases {
+        assert_eq!(end_reason_text("ended", Some(reason)), want, "{reason}");
+    }
+    assert_eq!(end_reason_text("ringing", None), "Klingelt");
+    assert_eq!(end_reason_text("active", None), "Läuft");
+    assert_eq!(end_reason_text("ended", None), "Anruf beendet");
+
+    let tz = chrono::FixedOffset::east_opt(3600).unwrap();
+    let row = HistoryRow::from_record(&record("ended", Some("answered_elsewhere")), &tz);
+    assert_eq!(row.time, "13.12. 14:05");
+    assert_eq!(row.duration, "1:23");
+    assert_eq!(row.result, "Auf anderem Gerät angenommen");
+    assert_eq!(row.answered_on.as_deref(), Some("Laptop"));
+
+    // Im Elementbaum: Zeile mit Zeit, Grund, Dauer, Ergebnis und „Angenommen auf“.
+    let rows = vec![
+        row,
+        HistoryRow::from_record(&record("ended", Some("timeout")), &tz),
+    ];
+    let (mut rt, log) = main_runtime(move |m| {
+        m.page = Page::History;
+        m.history.loaded = true;
+        m.history.rows = rows;
+    });
+    let els = rt.elements();
+    assert_eq!(text_of(&els, "call-0/time"), "13.12. 14:05");
+    assert_eq!(text_of(&els, "call-0/reason"), "Build fertig");
+    assert_eq!(text_of(&els, "call-0/duration"), "1:23");
+    assert_eq!(
+        text_of(&els, "call-0/result"),
+        "Auf anderem Gerät angenommen"
+    );
+    assert_eq!(text_of(&els, "call-0/device"), "Angenommen auf Laptop");
+    assert_eq!(text_of(&els, "call-1/result"), "Nicht angenommen");
+    // Ein Klick zeigt die Mitschrift.
+    rt.click("call-0");
+    assert_eq!(
+        log.lock().unwrap().as_slice(),
+        [Command::LoadCall("c1".into())]
+    );
+    assert!(rt.state.history.detail.is_some());
+}
+
+#[test]
+fn history_empty_and_detail() {
+    let (rt, _log) = main_runtime(|m| {
+        m.page = Page::History;
+        m.history.loaded = true;
+    });
+    assert_eq!(
+        text_of(&rt.elements(), "history-empty"),
+        "Noch keine Anrufe"
+    );
+}
+
+#[test]
+fn settings_pair_and_unpair() {
+    use super::settings::PairState;
+    let (mut rt, log) = main_runtime(|m| {
+        m.page = Page::Settings;
+        m.settings.pair = PairState::Unpaired;
+        m.settings.server = rune::TextEdit::new("https://call.example.org");
+        m.settings.code = rune::TextEdit::new("ABC123");
+    });
+    let els = rt.elements();
+    assert!(by_key(&els, "server").is_some());
+    assert!(by_key(&els, "code").is_some());
+    rt.click("pair");
+    assert_eq!(
+        log.lock().unwrap().as_slice(),
+        [Command::Pair {
+            server_url: "https://call.example.org".into(),
+            code: "ABC123".into()
+        }]
+    );
+    assert!(rt.state.settings.pairing);
+
+    let (mut rt, log) = main_runtime(|m| {
+        m.page = Page::Settings;
+        m.settings.pair = PairState::Paired {
+            server: "https://call.example.org".into(),
+        };
+    });
+    let els = rt.elements();
+    assert_eq!(text_of(&els, "paired-server"), "https://call.example.org");
+    assert!(by_key(&els, "code").is_none());
+    rt.click("idle-plus");
+    rt.click("volume-minus");
+    rt.click("unpair");
+    rt.click("save");
+    let log = log.lock().unwrap();
+    assert_eq!(log[0], Command::Unpair);
+    let Command::SaveSettings(s) = &log[1] else {
+        panic!("{log:?}")
+    };
+    assert_eq!(s.idle_timeout_secs, 3 * 60);
+    assert!((s.ringtone_volume - 0.7).abs() < 1e-6);
+}
+
+#[test]
+fn settings_locked_shows_issue() {
+    use super::settings::PairState;
+    let (rt, _log) = main_runtime(|m| {
+        m.page = Page::Settings;
+        m.settings.pair = PairState::Locked {
+            server: "https://call.example.org".into(),
+            issue: "Schlüsselbund gesperrt".into(),
+        };
+    });
+    assert_eq!(
+        text_of(&rt.elements(), "pair-issue"),
+        "Schlüsselbund gesperrt"
+    );
+}
+
+#[test]
+fn tabs_switch_pages_and_load_history() {
+    let (mut rt, log) = main_runtime(|_| {});
+    rt.click("tab-history");
+    assert_eq!(rt.state.page, Page::History);
+    assert_eq!(log.lock().unwrap().as_slice(), [Command::LoadHistory]);
+    rt.click("tab-settings");
+    assert_eq!(rt.state.page, Page::Settings);
+}

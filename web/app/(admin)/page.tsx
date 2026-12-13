@@ -8,6 +8,14 @@ import { api, useApi, useEvents } from "@/lib/api";
 import { ago, duration, endReasonText } from "@/lib/format";
 import type { CallRecord, Grant, LiveCall, Status, TranscriptLine } from "@/lib/types";
 
+// ringableText says which devices can ring, e.g. "2 Handys mit UnifiedPush, 1 Desktop."
+function ringableText(phones: number, desktops: number): string {
+  const parts = [];
+  if (phones > 0) parts.push(`${phones} Handy${phones > 1 ? "s" : ""} mit UnifiedPush`);
+  if (desktops > 0) parts.push(`${desktops} Desktop${desktops > 1 ? "s" : ""}`);
+  return parts.join(", ") + ".";
+}
+
 export default function Overview() {
   const status = useApi<Status>("/status");
   const grants = useApi<Grant[]>("/oauth/grants");
@@ -58,11 +66,11 @@ export default function Overview() {
       link: { href: "/models/", label: "Modelle" },
     },
     {
-      done: s.devices_with_push > 0,
+      done: s.devices_can_ring > 0,
       title: "Gerät gekoppelt",
       sub:
-        s.devices_with_push > 0
-          ? `${s.devices_with_push} Handy${s.devices_with_push > 1 ? "s" : ""} mit UnifiedPush.`
+        s.devices_can_ring > 0
+          ? ringableText(s.devices_with_push, s.devices_can_ring - s.devices_with_push)
           : s.devices > 0
             ? "Gekoppelt, aber noch ohne UnifiedPush-Verteiler."
             : "Scanne den QR-Code mit der Claude-Call-App.",

@@ -27,7 +27,9 @@ export default function Line({
   const headline = !call
     ? "Leitung frei"
     : call.status === "ringing"
-      ? `Klingelt bei ${call.ringing_on.join(", ")}`
+      ? call.ringing_on.length > 0
+        ? `Klingelt bei ${call.ringing_on.join(", ")}`
+        : "Klingelt"
       : phaseText[call.phase] ?? "Verbunden";
 
   return (

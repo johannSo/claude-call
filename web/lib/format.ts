@@ -1,3 +1,5 @@
+import type { CallRecord } from "./types";
+
 const rtf = new Intl.RelativeTimeFormat("de", { numeric: "auto" });
 const dtf = new Intl.DateTimeFormat("de-DE", { dateStyle: "medium", timeStyle: "short" });
 const tf = new Intl.DateTimeFormat("de-DE", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
@@ -49,3 +51,11 @@ export const phaseText: Record<string, string> = {
   thinking: "Claude denkt nach",
   "": "Verbindet",
 };
+
+// answeredOn names the device that answered a call. Older calls only know the one device they
+// rang on; a device that answered and was removed since has no name any more.
+export function answeredOn(c: CallRecord): string {
+  if (c.answered_by_name) return c.answered_by_name;
+  if (c.answered_by) return "entfernt";
+  return (c.answered_at && c.device_name) || "–";
+}

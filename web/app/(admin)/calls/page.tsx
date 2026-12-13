@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useState } from "react";
 import { ErrorNote, Loading, PageHead } from "@/components/ui";
 import { useApi, useEvents } from "@/lib/api";
-import { dateTime, duration, endReasonText } from "@/lib/format";
+import { answeredOn, dateTime, duration, endReasonText } from "@/lib/format";
 import type { CallRecord } from "@/lib/types";
 
 const PAGE = 30;
@@ -36,7 +36,7 @@ export default function CallsPage() {
                 <div>
                   <div className="title">{c.reason}</div>
                   <div className="sub">
-                    {dateTime(c.created_at)}, {c.source === "test" ? "Testanruf" : c.client_name || "Claude"}, Angenommen auf {c.answered_by_name || "–"}
+                    {dateTime(c.created_at)}, {c.source === "test" ? "Testanruf" : c.client_name || "Claude"}, Angenommen auf {answeredOn(c)}
                   </div>
                 </div>
                 <div style={{ textAlign: "right" }}>

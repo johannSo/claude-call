@@ -72,6 +72,7 @@ export interface Status {
   voice_ready: boolean;
   devices: number;
   devices_with_push: number;
+  devices_can_ring: number;
   active_calls: LiveCall[];
   missing_models: string[] | null;
   vapid_public_key: string;

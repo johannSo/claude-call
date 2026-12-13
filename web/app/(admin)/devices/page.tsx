@@ -61,7 +61,7 @@ function PairingPanel({ onDone }: { onDone: () => void }) {
         <QRCodeSVG value={p.qr_payload} size={196} level="M" marginSize={0} />
       </div>
       <div>
-        <h2>Handy koppeln</h2>
+        <h2>Gerät koppeln</h2>
         <ol className="steps">
           <li>Claude-Call-App öffnen und „Mit Server koppeln“ wählen.</li>
           <li>Diesen Code scannen.</li>
@@ -110,7 +110,7 @@ export default function DevicesPage() {
       <PageHead title="Geräte" intro="Die Geräte, die klingeln, wenn Claude anruft. Handys bekommen eine Push-Nachricht, Desktops klingeln, wenn du gerade daran arbeitest.">
         {!pairing && (
           <button className="primary" onClick={() => setPairing(true)}>
-            Handy koppeln
+            Gerät koppeln
           </button>
         )}
       </PageHead>
@@ -120,7 +120,7 @@ export default function DevicesPage() {
           onDone={() => {
             setPairing(false);
             reload();
-            toast("Handy gekoppelt");
+            toast("Gerät gekoppelt");
           }}
         />
       )}
@@ -134,7 +134,7 @@ export default function DevicesPage() {
           !pairing && (
             <div className="empty">
               <strong>Noch kein Gerät gekoppelt.</strong>
-              Installiere die Claude-Call-App und koppele sie mit einem QR-Code.
+              Erzeuge einen Kopplungscode und gib ihn in der App auf dem Handy oder am Desktop ein.
             </div>
           )
         ) : (

@@ -6,7 +6,7 @@ import { Suspense } from "react";
 import Transcript from "@/components/Transcript";
 import { ErrorNote, Loading, PageHead, useToast } from "@/components/ui";
 import { api, useApi, useEvents } from "@/lib/api";
-import { dateTime, duration, endReasonText } from "@/lib/format";
+import { answeredOn, dateTime, duration, endReasonText } from "@/lib/format";
 import type { CallRecord, LiveCall, TranscriptLine } from "@/lib/types";
 
 type Detail = { call: CallRecord; transcript: TranscriptLine[]; live?: LiveCall };
@@ -58,7 +58,7 @@ function CallView() {
       <dl className="form-grid" style={{ margin: "0 0 32px" }}>
         {[
           ["Anrufer", c.source === "test" ? "Echo-Bot (Test)" : c.client_name || "Claude"],
-          ["Angenommen auf", c.answered_by_name || "–"],
+          ["Angenommen auf", answeredOn(c)],
           ["Beginn", dateTime(c.created_at)],
           ["Dauer", c.answered_at ? duration(c.answered_at, c.ended_at) : "nicht angenommen"],
           ["Ende", c.status === "ended" ? endReasonText[c.end_reason ?? ""] ?? c.end_reason : "läuft noch"],

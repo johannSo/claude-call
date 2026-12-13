@@ -22,12 +22,7 @@ import (
 
 func (a *API) handleStatus(w http.ResponseWriter, r *http.Request) {
 	devs, _ := a.Store.ListDevices(r.Context())
-	pushOK := 0
-	for _, d := range devs {
-		if d.PushEndpoint != "" && d.PushStatus != "gone" {
-			pushOK++
-		}
-	}
+	pushOK, canRing := countDevices(devs)
 	var missing []string
 	for _, id := range models.Defaults {
 		if !a.Models.Installed(id) {
@@ -42,12 +37,28 @@ func (a *API) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"voice_ready":        a.Voice.Ready() == nil,
 		"devices":            len(devs),
 		"devices_with_push":  pushOK,
+		"devices_can_ring":   canRing,
 		"active_calls":       a.Calls.Active(),
 		"missing_models":     missing,
 		"vapid_public_key":   a.Push.VAPIDPublicKey(),
 		"server_time":        time.Now().Format(time.RFC3339),
 		"quiet_hours_active": a.Settings.Get().Call.QuietHours.InQuietHours(time.Now()),
 	})
+}
+
+// countDevices counts the phones with UnifiedPush and the devices that can ring at all:
+// those phones and every desktop (it rings whenever it is connected).
+func countDevices(devs []*store.Device) (withPush, canRing int) {
+	for _, d := range devs {
+		switch {
+		case d.Kind == store.KindDesktop:
+			canRing++
+		case d.PushEndpoint != "" && d.PushStatus != "gone":
+			withPush++
+			canRing++
+		}
+	}
+	return withPush, canRing
 }
 
 // handleEvents streams live updates as Server-Sent Events.

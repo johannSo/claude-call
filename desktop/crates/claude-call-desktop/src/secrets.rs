@@ -22,6 +22,7 @@ pub enum StoreKind {
 pub trait TokenStore: Send + Sync {
     fn get(&self) -> Result<Option<String>, StoreError>;
     fn set(&self, t: &str) -> Result<(), StoreError>;
+    #[allow(dead_code)] // „Entkoppeln“ in den Einstellungen (Task 8)
     fn clear(&self) -> Result<(), StoreError>;
 }
 
@@ -104,12 +105,17 @@ fn io_err(e: std::io::Error) -> StoreError {
 }
 
 /// Text für den Tray, wenn der Speicher Probleme macht; `None`, wenn alles in Ordnung ist.
+#[allow(dead_code)] // Einstellungen der Oberfläche (Task 8)
 pub fn store_status_text(store: &dyn TokenStore) -> Option<String> {
-    match store.get() {
-        Ok(_) => None,
-        Err(StoreError::Locked) => Some("Schlüsselbund gesperrt".into()),
-        Err(StoreError::Unavailable) => Some("Schlüsselbund nicht erreichbar".into()),
-        Err(StoreError::Io(e)) => Some(format!("Token-Speicher: {e}")),
+    store.get().err().map(|e| store_error_text(&e))
+}
+
+/// Text für den Tray zu einem Fehler des Token-Speichers.
+pub fn store_error_text(e: &StoreError) -> String {
+    match e {
+        StoreError::Locked => "Schlüsselbund gesperrt".into(),
+        StoreError::Unavailable => "Schlüsselbund nicht erreichbar".into(),
+        StoreError::Io(e) => format!("Token-Speicher: {e}"),
     }
 }
 

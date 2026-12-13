@@ -9,14 +9,24 @@ name = "claude-call"
 path = "src/main.rs"
 
 [dependencies]
+cc-audio = { path = "../cc-audio" }
+cc-core = { path = "../cc-core" }
+cc-net = { path = "../cc-net" }
+chrono.workspace = true
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
 oo7 = { version = "0.6", default-features = false, features = ["tokio", "native_crypto"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
 tracing = "0.1"
+tracing-journald = "0.3"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+url = "2"
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 
 [dev-dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
+serde_json.workspace = true
 tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "process", "test-util"] }

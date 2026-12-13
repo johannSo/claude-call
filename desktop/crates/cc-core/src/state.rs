@@ -50,7 +50,12 @@ pub enum Input {
     UserDecline,
     UserHangup,
     UserMute(bool),
-    AcceptResult(AcceptOutcome),
+    /// Ergebnis von `SendAccept(call_id)`. Ein Ergebnis für einen anderen Anruf als den,
+    /// der gerade angenommen wird, startet nichts.
+    AcceptResult {
+        call_id: String,
+        outcome: AcceptOutcome,
+    },
     AudioMsg(AudioServerMsg),
     AudioClosed,
     /// `now_utc` dient nur dem Vergleich mit `expires_at` des Servers.
@@ -414,7 +419,9 @@ impl Machine {
                     self.call = Call::Idle;
                 }
             }
-            Input::AcceptResult(outcome) => self.accept_result(outcome, now, &mut fx),
+            Input::AcceptResult { call_id, outcome } => {
+                self.accept_result(call_id, outcome, now, &mut fx)
+            }
             Input::UserHangup => {
                 if matches!(self.call, Call::Talking { .. }) {
                     fx.push(Effect::SendHangup);
@@ -597,14 +604,24 @@ impl Machine {
         };
     }
 
-    fn accept_result(&mut self, outcome: AcceptOutcome, now: Instant, fx: &mut Vec<Effect>) {
-        let Call::Accepting { call_id, .. } = &self.call else {
-            if let Some(id) = self.abandoned_accept.take()
-                && outcome == AcceptOutcome::Ok
-            {
-                fx.push(Effect::SendHangupRest(id));
+    fn accept_result(
+        &mut self,
+        result_id: String,
+        outcome: AcceptOutcome,
+        now: Instant,
+        fx: &mut Vec<Effect>,
+    ) {
+        let call_id = match &self.call {
+            Call::Accepting { call_id, .. } if *call_id == result_id => call_id,
+            _ => {
+                if self.abandoned_accept.as_deref() == Some(result_id.as_str()) {
+                    self.abandoned_accept = None;
+                    if outcome == AcceptOutcome::Ok {
+                        fx.push(Effect::SendHangupRest(result_id));
+                    }
+                }
+                return;
             }
-            return;
         };
         match outcome {
             AcceptOutcome::Ok => {
@@ -693,6 +710,13 @@ mod tests {
 
     const ID: &str = "call-1";
 
+    fn res(id: &str, outcome: AcceptOutcome) -> Input {
+        Input::AcceptResult {
+            call_id: id.into(),
+            outcome,
+        }
+    }
+
     struct H {
         m: Machine,
         t0: Instant,
@@ -753,8 +777,7 @@ mod tests {
             self.ringing(ID, 0);
             self.m
                 .handle(Input::UserAccept { via_key: false }, self.at(10));
-            self.m
-                .handle(Input::AcceptResult(AcceptOutcome::Ok), self.at(20));
+            self.m.handle(res(ID, AcceptOutcome::Ok), self.at(20));
         }
     }
 
@@ -887,7 +910,7 @@ mod tests {
         h.ringing(ID, 0);
         h.m.handle(Input::UserAccept { via_key: false }, h.at(10));
         assert_eq!(
-            h.m.handle(Input::AcceptResult(AcceptOutcome::Ok), h.at(20)),
+            h.m.handle(res(ID, AcceptOutcome::Ok), h.at(20)),
             vec![
                 Effect::StartAudio(ID.into()),
                 Effect::HideOverlay,
@@ -909,10 +932,8 @@ mod tests {
         let mut h = H::new();
         h.ringing(ID, 0);
         h.m.handle(Input::UserAccept { via_key: false }, h.at(10));
-        let e = h.m.handle(
-            Input::AcceptResult(AcceptOutcome::AnsweredElsewhere),
-            h.at(20),
-        );
+        let e =
+            h.m.handle(res(ID, AcceptOutcome::AnsweredElsewhere), h.at(20));
         assert!(!e.iter().any(|x| matches!(x, Effect::StartAudio(_))));
         assert_eq!(note(&h), Some(NOTE_ELSEWHERE));
         assert_eq!(h.tick(2019, 1), vec![]);
@@ -927,7 +948,7 @@ mod tests {
         h.cancel(ID, CancelWhy::AnsweredElsewhere, 15);
         assert_eq!(note(&h), Some(NOTE_ELSEWHERE));
         // Ein spätes 200 startet kein Audio mehr.
-        let e = h.m.handle(Input::AcceptResult(AcceptOutcome::Ok), h.at(20));
+        let e = h.m.handle(res(ID, AcceptOutcome::Ok), h.at(20));
         assert!(!e.iter().any(|x| matches!(x, Effect::StartAudio(_))));
         assert!(matches!(h.m.snapshot().call, CallView::Ringing { .. }));
     }
@@ -938,7 +959,7 @@ mod tests {
         h.ringing(ID, 0);
         h.m.handle(Input::UserAccept { via_key: false }, h.at(10));
         assert_eq!(
-            h.m.handle(Input::AcceptResult(AcceptOutcome::Gone), h.at(20)),
+            h.m.handle(res(ID, AcceptOutcome::Gone), h.at(20)),
             vec![Effect::HideOverlay]
         );
         assert_eq!(h.m.snapshot().call, CallView::Idle);
@@ -1271,10 +1292,34 @@ mod tests {
             let e = h.cancel(ID, why, 15);
             assert!(e.contains(&Effect::HideOverlay));
             assert!(!e.iter().any(|x| matches!(x, Effect::NotifyMissed { .. })));
-            let e = h.m.handle(Input::AcceptResult(AcceptOutcome::Ok), h.at(20));
+            let e = h.m.handle(res(ID, AcceptOutcome::Ok), h.at(20));
             assert_eq!(e, vec![Effect::SendHangupRest(ID.into())]);
             assert_eq!(h.m.snapshot().call, CallView::Idle);
         }
+    }
+
+    #[test]
+    fn accept_result_for_other_call_ignored() {
+        let mut h = H::new();
+        // A wird angenommen und abgesagt, bevor das Ergebnis da ist.
+        h.ringing("call-a", 0);
+        h.m.handle(Input::UserAccept { via_key: false }, h.at(10));
+        h.cancel("call-a", CancelWhy::CallerHungUp, 15);
+        // B klingelt und wird angenommen.
+        h.ringing("call-b", 100);
+        h.m.handle(Input::UserAccept { via_key: false }, h.at(110));
+        // Das späte Ergebnis von A darf B nicht starten, A wird per REST beendet.
+        let e = h.m.handle(res("call-a", AcceptOutcome::Ok), h.at(120));
+        assert_eq!(e, vec![Effect::SendHangupRest("call-a".into())]);
+        assert_eq!(h.m.snapshot().call, CallView::Connecting);
+        // Ein Ergebnis für einen ganz fremden Anruf ändert nichts.
+        let e =
+            h.m.handle(res("call-x", AcceptOutcome::AnsweredElsewhere), h.at(125));
+        assert_eq!(e, vec![]);
+        assert_eq!(h.m.snapshot().call, CallView::Connecting);
+        // Erst das Ergebnis von B startet Audio für B.
+        let e = h.m.handle(res("call-b", AcceptOutcome::Ok), h.at(130));
+        assert_eq!(e[0], Effect::StartAudio("call-b".into()));
     }
 
     #[test]
@@ -1283,8 +1328,7 @@ mod tests {
         h.ringing(ID, 0);
         h.m.handle(Input::UserAccept { via_key: false }, h.at(10));
         h.cancel(ID, CancelWhy::Declined, 15);
-        let e =
-            h.m.handle(Input::AcceptResult(AcceptOutcome::Gone), h.at(20));
+        let e = h.m.handle(res(ID, AcceptOutcome::Gone), h.at(20));
         assert_eq!(e, vec![]);
     }
 

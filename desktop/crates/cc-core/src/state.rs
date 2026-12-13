@@ -1,0 +1,1102 @@
+//! Reine Zustandsmaschine des Clients: Eingaben rein, Effekte raus, keine Ein- und Ausgabe.
+
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Utc};
+
+use crate::backoff::Backoff;
+use crate::protocol::{AudioServerMsg, CancelWhy, Phase, ServerEvent, StopReason};
+
+/// So lange nach dem Erscheinen des Overlays wird ein Enter ignoriert.
+pub const ENTER_GUARD: Duration = Duration::from_millis(500);
+/// So lange bleibt der Hinweis „Auf anderem Gerät angenommen“ stehen.
+pub const NOTE_HOLD: Duration = Duration::from_secs(2);
+pub const NOTE_ELSEWHERE: &str = "Auf anderem Gerät angenommen";
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AcceptOutcome {
+    Ok,
+    AnsweredElsewhere,
+    Gone,
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Input {
+    Connected,
+    Disconnected {
+        stop: Option<StopReason>,
+    },
+    Unauthorized,
+    Event(ServerEvent),
+    Presence {
+        active: bool,
+        dnd: bool,
+    },
+    UserAccept {
+        via_key: bool,
+    },
+    UserDecline,
+    UserHangup,
+    UserMute(bool),
+    AcceptResult(AcceptOutcome),
+    AudioMsg(AudioServerMsg),
+    AudioClosed,
+    /// `now_utc` dient nur dem Vergleich mit `expires_at` des Servers.
+    Tick {
+        now_utc: DateTime<Utc>,
+    },
+    Sleep,
+    Wake,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Effect {
+    ShowOverlay,
+    HideOverlay,
+    StartRingtone,
+    StopRingtone,
+    SendAccept(String),
+    SendDecline(String),
+    StartAudio(String),
+    StopAudio,
+    SendHangup,
+    SendMute(bool),
+    SendPresence { active: bool, dnd: bool },
+    NotifyMissed { call_id: String, reason: String },
+    OpenCallWindow,
+    Connect,
+    Disconnect,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnState {
+    Unpaired,
+    Connecting,
+    Connected,
+    Backoff { retry_in: Duration },
+    Unauthorized,
+    Removed,
+    Replaced,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TranscriptEntry {
+    pub role: String,
+    pub text: String,
+    pub interrupted: bool,
+    pub final_: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CallView {
+    Idle,
+    Ringing {
+        call_id: String,
+        reason: String,
+        note: Option<&'static str>,
+    },
+    Connecting,
+    InCall {
+        phase: Phase,
+        transcript: Vec<TranscriptEntry>,
+        started: Instant,
+        muted: bool,
+    },
+    Ended {
+        text: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PresenceState {
+    pub active: bool,
+    pub dnd: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Snapshot {
+    pub conn: ConnState,
+    pub call: CallView,
+    pub presence: PresenceState,
+}
+
+#[derive(Debug)]
+enum Call {
+    Idle,
+    Ringing {
+        call_id: String,
+        reason: String,
+        expires_at: DateTime<Utc>,
+        shown: Instant,
+        /// Gesetzt, sobald der Anruf woanders angenommen wurde; das Overlay bleibt bis `hide_at`.
+        note: Option<(&'static str, Instant)>,
+    },
+    /// Annehmen ist unterwegs; das Overlay bleibt, bis das Ergebnis da ist.
+    Accepting {
+        call_id: String,
+        reason: String,
+        expires_at: DateTime<Utc>,
+        shown: Instant,
+    },
+    Talking {
+        phase: Phase,
+        transcript: Vec<TranscriptEntry>,
+        started: Instant,
+        muted: bool,
+    },
+    Ended {
+        text: String,
+    },
+}
+
+#[derive(Debug)]
+enum Conn {
+    Connecting,
+    Connected,
+    Backoff { until: Instant },
+    Unauthorized,
+    Removed,
+    Replaced,
+}
+
+#[derive(Debug)]
+pub struct Machine {
+    conn: Conn,
+    unpaired: bool,
+    sleeping: bool,
+    backoff: Backoff,
+    rng: u64,
+    presence: PresenceState,
+    call: Call,
+    last_now: Option<Instant>,
+}
+
+impl Default for Machine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Machine {
+    /// Startet im Zustand `Connecting`: der Controller verbindet sich beim Start selbst.
+    pub fn new() -> Self {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9E37_79B9_7F4A_7C15);
+        Self::with_seed(seed)
+    }
+
+    /// Wie `new`, mit festem Startwert für die Streuung des Backoffs (für Tests).
+    pub fn with_seed(seed: u64) -> Self {
+        Self {
+            conn: Conn::Connecting,
+            unpaired: false,
+            sleeping: false,
+            backoff: Backoff::new(),
+            rng: seed | 1,
+            presence: PresenceState {
+                active: true,
+                dnd: false,
+            },
+            call: Call::Idle,
+            last_now: None,
+        }
+    }
+
+    /// Noch kein Token: `snapshot().conn` ist `Unpaired`, bis `Connected` oder `Wake` kommt.
+    pub fn unpaired() -> Self {
+        Self {
+            unpaired: true,
+            ..Self::new()
+        }
+    }
+
+    /// Zufallszahl in 0..1 (xorshift64) für die Streuung des Backoffs.
+    fn jitter(&mut self) -> f64 {
+        let mut x = self.rng;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng = x;
+        (x >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        let now = self.last_now;
+        let conn = if self.unpaired && matches!(self.conn, Conn::Connecting) {
+            ConnState::Unpaired
+        } else {
+            match &self.conn {
+                Conn::Connecting => ConnState::Connecting,
+                Conn::Connected => ConnState::Connected,
+                Conn::Backoff { until } => ConnState::Backoff {
+                    retry_in: now.map_or(Duration::ZERO, |n| until.saturating_duration_since(n)),
+                },
+                Conn::Unauthorized => ConnState::Unauthorized,
+                Conn::Removed => ConnState::Removed,
+                Conn::Replaced => ConnState::Replaced,
+            }
+        };
+        let call = match &self.call {
+            Call::Idle => CallView::Idle,
+            Call::Ringing {
+                call_id,
+                reason,
+                note,
+                ..
+            } => CallView::Ringing {
+                call_id: call_id.clone(),
+                reason: reason.clone(),
+                note: note.map(|(n, _)| n),
+            },
+            Call::Accepting { .. } => CallView::Connecting,
+            Call::Talking {
+                phase,
+                transcript,
+                started,
+                muted,
+            } => CallView::InCall {
+                phase: *phase,
+                transcript: transcript.clone(),
+                started: *started,
+                muted: *muted,
+            },
+            Call::Ended { text } => CallView::Ended { text: text.clone() },
+        };
+        Snapshot {
+            conn,
+            call,
+            presence: self.presence,
+        }
+    }
+
+    pub fn handle(&mut self, input: Input, now: Instant) -> Vec<Effect> {
+        self.last_now = Some(now);
+        let mut fx = Vec::new();
+        match input {
+            Input::Connected => {
+                self.unpaired = false;
+                self.conn = Conn::Connected;
+                self.backoff.reset();
+                fx.push(Effect::SendPresence {
+                    active: self.presence.active,
+                    dnd: self.presence.dnd,
+                });
+            }
+            Input::Disconnected { stop } => {
+                self.drop_ringing(&mut fx);
+                self.conn = match stop {
+                    Some(StopReason::Removed) => Conn::Removed,
+                    Some(StopReason::Replaced) => Conn::Replaced,
+                    Some(StopReason::BadProtocol) => Conn::Unauthorized,
+                    None => {
+                        let r = self.jitter();
+                        let wait = self.backoff.next(r);
+                        Conn::Backoff { until: now + wait }
+                    }
+                };
+            }
+            Input::Unauthorized => {
+                self.drop_ringing(&mut fx);
+                self.conn = Conn::Unauthorized;
+            }
+            Input::Presence { active, dnd } => {
+                let new = PresenceState { active, dnd };
+                if new != self.presence {
+                    self.presence = new;
+                    if matches!(self.conn, Conn::Connected) {
+                        fx.push(Effect::SendPresence { active, dnd });
+                    }
+                }
+            }
+            Input::Sleep => {
+                self.sleeping = true;
+                fx.push(Effect::Disconnect);
+            }
+            Input::Wake => {
+                self.sleeping = false;
+                if !matches!(
+                    self.conn,
+                    Conn::Unauthorized | Conn::Removed | Conn::Replaced
+                ) {
+                    self.unpaired = false;
+                    self.backoff.reset();
+                    self.conn = Conn::Connecting;
+                    fx.push(Effect::Connect);
+                }
+            }
+            Input::Tick { now_utc } => self.tick(now, now_utc, &mut fx),
+            Input::Event(ev) => self.event(ev, now, &mut fx),
+            Input::UserAccept { via_key } => {
+                if let Call::Ringing {
+                    call_id,
+                    reason,
+                    expires_at,
+                    shown,
+                    note: None,
+                } = &self.call
+                    && !(via_key && now.saturating_duration_since(*shown) < ENTER_GUARD)
+                {
+                    fx.push(Effect::SendAccept(call_id.clone()));
+                    fx.push(Effect::StopRingtone);
+                    self.call = Call::Accepting {
+                        call_id: call_id.clone(),
+                        reason: reason.clone(),
+                        expires_at: *expires_at,
+                        shown: *shown,
+                    };
+                }
+            }
+            Input::UserDecline => {
+                if let Call::Ringing { call_id, note, .. } = &self.call {
+                    if note.is_none() {
+                        fx.push(Effect::SendDecline(call_id.clone()));
+                        fx.push(Effect::HideOverlay);
+                        fx.push(Effect::StopRingtone);
+                    } else {
+                        fx.push(Effect::HideOverlay);
+                    }
+                    self.call = Call::Idle;
+                }
+            }
+            Input::AcceptResult(outcome) => self.accept_result(outcome, now, &mut fx),
+            Input::UserHangup => {
+                if matches!(self.call, Call::Talking { .. }) {
+                    fx.push(Effect::SendHangup);
+                    fx.push(Effect::StopAudio);
+                    self.call = Call::Ended {
+                        text: "Aufgelegt".into(),
+                    };
+                }
+            }
+            Input::UserMute(on) => {
+                if let Call::Talking { muted, .. } = &mut self.call {
+                    *muted = on;
+                    fx.push(Effect::SendMute(on));
+                }
+            }
+            Input::AudioMsg(msg) => self.audio_msg(msg, &mut fx),
+            Input::AudioClosed => {
+                if matches!(self.call, Call::Talking { .. }) {
+                    self.call = Call::Ended {
+                        text: "Verbindung getrennt".into(),
+                    };
+                }
+            }
+        }
+        fx
+    }
+
+    /// Ein klingelnder (oder gerade angenommener) Anruf gilt nach einem Verbindungsabbruch
+    /// nicht mehr: der Server schickt ihn beim Neuverbinden noch einmal, wenn er noch klingelt.
+    fn drop_ringing(&mut self, fx: &mut Vec<Effect>) {
+        if let Call::Ringing { note, .. } = &self.call {
+            if note.is_none() {
+                fx.push(Effect::HideOverlay);
+                fx.push(Effect::StopRingtone);
+            } else {
+                fx.push(Effect::HideOverlay);
+            }
+            self.call = Call::Idle;
+        }
+    }
+
+    fn tick(&mut self, now: Instant, now_utc: DateTime<Utc>, fx: &mut Vec<Effect>) {
+        if let Conn::Backoff { until } = self.conn
+            && now >= until
+            && !self.sleeping
+        {
+            self.conn = Conn::Connecting;
+            fx.push(Effect::Connect);
+        }
+        match &self.call {
+            Call::Ringing {
+                note: Some((_, hide_at)),
+                ..
+            } if now >= *hide_at => {
+                fx.push(Effect::HideOverlay);
+                self.call = Call::Idle;
+            }
+            Call::Ringing {
+                call_id,
+                reason,
+                expires_at,
+                note: None,
+                ..
+            } if now_utc >= *expires_at => {
+                fx.push(Effect::HideOverlay);
+                fx.push(Effect::StopRingtone);
+                fx.push(Effect::NotifyMissed {
+                    call_id: call_id.clone(),
+                    reason: reason.clone(),
+                });
+                self.call = Call::Idle;
+            }
+            _ => {}
+        }
+    }
+
+    fn event(&mut self, ev: ServerEvent, now: Instant, fx: &mut Vec<Effect>) {
+        match ev {
+            ServerEvent::Ringing {
+                call_id,
+                reason,
+                expires_at,
+            } => {
+                if matches!(self.call, Call::Idle | Call::Ended { .. }) {
+                    self.call = Call::Ringing {
+                        call_id,
+                        reason,
+                        expires_at,
+                        shown: now,
+                        note: None,
+                    };
+                    fx.push(Effect::ShowOverlay);
+                    fx.push(Effect::StartRingtone);
+                }
+            }
+            ServerEvent::Cancelled { call_id, why } => match &self.call {
+                Call::Ringing {
+                    call_id: cur,
+                    reason,
+                    note: None,
+                    ..
+                } if *cur == call_id => {
+                    fx.push(Effect::StopRingtone);
+                    match why {
+                        CancelWhy::AnsweredElsewhere => self.show_note(now),
+                        CancelWhy::Timeout => {
+                            fx.push(Effect::HideOverlay);
+                            fx.push(Effect::NotifyMissed {
+                                call_id,
+                                reason: reason.clone(),
+                            });
+                            self.call = Call::Idle;
+                        }
+                        CancelWhy::Declined | CancelWhy::CallerHungUp | CancelWhy::Other(_) => {
+                            fx.push(Effect::HideOverlay);
+                            self.call = Call::Idle;
+                        }
+                    }
+                }
+                Call::Accepting { call_id: cur, .. } if *cur == call_id => match why {
+                    CancelWhy::AnsweredElsewhere => self.show_note(now),
+                    _ => {
+                        fx.push(Effect::HideOverlay);
+                        self.call = Call::Idle;
+                    }
+                },
+                _ => {}
+            },
+            ServerEvent::Unknown => {}
+        }
+    }
+
+    /// Zeigt „Auf anderem Gerät angenommen“ und merkt, wann das Overlay verschwindet.
+    /// Ein späteres `AcceptResult` fällt danach ins Leere, es startet also kein Audio mehr.
+    fn show_note(&mut self, now: Instant) {
+        let old = std::mem::replace(&mut self.call, Call::Idle);
+        let (call_id, reason, expires_at, shown) = match old {
+            Call::Ringing {
+                call_id,
+                reason,
+                expires_at,
+                shown,
+                ..
+            }
+            | Call::Accepting {
+                call_id,
+                reason,
+                expires_at,
+                shown,
+            } => (call_id, reason, expires_at, shown),
+            other => {
+                self.call = other;
+                return;
+            }
+        };
+        self.call = Call::Ringing {
+            call_id,
+            reason,
+            expires_at,
+            shown,
+            note: Some((NOTE_ELSEWHERE, now + NOTE_HOLD)),
+        };
+    }
+
+    fn accept_result(&mut self, outcome: AcceptOutcome, now: Instant, fx: &mut Vec<Effect>) {
+        let Call::Accepting { call_id, .. } = &self.call else {
+            return;
+        };
+        match outcome {
+            AcceptOutcome::Ok => {
+                fx.push(Effect::StartAudio(call_id.clone()));
+                fx.push(Effect::HideOverlay);
+                fx.push(Effect::OpenCallWindow);
+                self.call = Call::Talking {
+                    phase: Phase::Listening,
+                    transcript: Vec::new(),
+                    started: now,
+                    muted: false,
+                };
+            }
+            AcceptOutcome::AnsweredElsewhere => self.show_note(now),
+            AcceptOutcome::Gone => {
+                fx.push(Effect::HideOverlay);
+                self.call = Call::Idle;
+            }
+            AcceptOutcome::Failed(msg) => {
+                fx.push(Effect::HideOverlay);
+                self.call = Call::Ended {
+                    text: format!("Annehmen fehlgeschlagen: {msg}"),
+                };
+            }
+        }
+    }
+
+    fn audio_msg(&mut self, msg: AudioServerMsg, fx: &mut Vec<Effect>) {
+        let Call::Talking {
+            phase, transcript, ..
+        } = &mut self.call
+        else {
+            return;
+        };
+        match msg {
+            AudioServerMsg::State(p) => *phase = p,
+            AudioServerMsg::Transcript {
+                role,
+                text,
+                final_,
+                interrupted,
+            } => {
+                // Eine Zwischenfassung derselben Rolle wird durch die nächste ersetzt.
+                if let Some(last) = transcript.last()
+                    && !last.final_
+                    && last.role == role
+                {
+                    transcript.pop();
+                }
+                transcript.push(TranscriptEntry {
+                    role,
+                    text,
+                    interrupted,
+                    final_,
+                });
+            }
+            AudioServerMsg::Bye(reason) => {
+                fx.push(Effect::StopAudio);
+                self.call = Call::Ended {
+                    text: end_text(&reason).into(),
+                };
+            }
+            AudioServerMsg::Hello { .. }
+            | AudioServerMsg::UttStart(_)
+            | AudioServerMsg::UttEnd
+            | AudioServerMsg::StopPlayback
+            | AudioServerMsg::Pong
+            | AudioServerMsg::Unknown => {}
+        }
+    }
+}
+
+fn end_text(reason: &str) -> &'static str {
+    match reason {
+        "admin_hung_up" => "Vom Server beendet",
+        "connection_lost" => "Verbindung verloren",
+        "server_shutdown" => "Server wird neu gestartet",
+        "declined" | "no_answer" => "Nicht angenommen",
+        _ => "Gespräch beendet",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ID: &str = "call-1";
+
+    struct H {
+        m: Machine,
+        t0: Instant,
+        utc0: DateTime<Utc>,
+    }
+
+    impl H {
+        fn new() -> Self {
+            let mut m = Machine::with_seed(7);
+            let t0 = Instant::now();
+            m.handle(Input::Connected, t0);
+            Self {
+                m,
+                t0,
+                utc0: "2026-12-13T10:00:00Z".parse().unwrap(),
+            }
+        }
+        fn at(&self, ms: u64) -> Instant {
+            self.t0 + Duration::from_millis(ms)
+        }
+        fn ringing(&mut self, id: &str, ms: u64) -> Vec<Effect> {
+            let ev = ServerEvent::Ringing {
+                call_id: id.into(),
+                reason: "Build fertig".into(),
+                expires_at: self.utc0 + chrono::Duration::seconds(30),
+            };
+            self.m.handle(Input::Event(ev), self.at(ms))
+        }
+        fn cancel(&mut self, id: &str, why: CancelWhy, ms: u64) -> Vec<Effect> {
+            let ev = ServerEvent::Cancelled {
+                call_id: id.into(),
+                why,
+            };
+            self.m.handle(Input::Event(ev), self.at(ms))
+        }
+        fn tick(&mut self, ms: u64, utc_secs: i64) -> Vec<Effect> {
+            let now_utc = self.utc0 + chrono::Duration::seconds(utc_secs);
+            self.m.handle(Input::Tick { now_utc }, self.at(ms))
+        }
+        fn accept_ok(&mut self) {
+            self.ringing(ID, 0);
+            self.m
+                .handle(Input::UserAccept { via_key: false }, self.at(10));
+            self.m
+                .handle(Input::AcceptResult(AcceptOutcome::Ok), self.at(20));
+        }
+    }
+
+    fn note(h: &H) -> Option<&'static str> {
+        match h.m.snapshot().call {
+            CallView::Ringing { note, .. } => note,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn ringing_shows_overlay_once() {
+        let mut h = H::new();
+        assert_eq!(
+            h.ringing(ID, 0),
+            vec![Effect::ShowOverlay, Effect::StartRingtone]
+        );
+        assert_eq!(
+            h.m.snapshot().call,
+            CallView::Ringing {
+                call_id: ID.into(),
+                reason: "Build fertig".into(),
+                note: None
+            }
+        );
+    }
+
+    #[test]
+    fn duplicate_ringing_no_effects() {
+        let mut h = H::new();
+        h.ringing(ID, 0);
+        assert_eq!(h.ringing(ID, 100), vec![]);
+    }
+
+    #[test]
+    fn expiry_notifies_missed() {
+        let mut h = H::new();
+        h.ringing(ID, 0);
+        assert_eq!(h.tick(1000, 29), vec![]);
+        assert_eq!(
+            h.tick(2000, 30),
+            vec![
+                Effect::HideOverlay,
+                Effect::StopRingtone,
+                Effect::NotifyMissed {
+                    call_id: ID.into(),
+                    reason: "Build fertig".into()
+                }
+            ]
+        );
+        assert_eq!(h.m.snapshot().call, CallView::Idle);
+        assert_eq!(h.tick(3000, 31), vec![]);
+    }
+
+    #[test]
+    fn cancel_elsewhere_shows_note_then_hides() {
+        let mut h = H::new();
+        h.ringing(ID, 0);
+        assert_eq!(
+            h.cancel(ID, CancelWhy::AnsweredElsewhere, 1000),
+            vec![Effect::StopRingtone]
+        );
+        assert_eq!(note(&h), Some("Auf anderem Gerät angenommen"));
+        assert_eq!(h.tick(2900, 3), vec![]);
+        // Auch ein abgelaufenes expires_at meldet währenddessen nichts als verpasst.
+        assert_eq!(h.tick(2990, 31), vec![]);
+        assert_eq!(h.tick(3000, 3), vec![Effect::HideOverlay]);
+        assert_eq!(h.m.snapshot().call, CallView::Idle);
+    }
+
+    #[test]
+    fn cancel_timeout_notifies_declined_and_hung_up_hide() {
+        let mut h = H::new();
+        h.ringing(ID, 0);
+        let e = h.cancel(ID, CancelWhy::Timeout, 100);
+        assert!(e.contains(&Effect::NotifyMissed {
+            call_id: ID.into(),
+            reason: "Build fertig".into()
+        }));
+        assert!(e.contains(&Effect::HideOverlay) && e.contains(&Effect::StopRingtone));
+        for why in [CancelWhy::Declined, CancelWhy::CallerHungUp] {
+            let mut h = H::new();
+            h.ringing(ID, 0);
+            let e = h.cancel(ID, why, 100);
+            assert!(e.contains(&Effect::HideOverlay) && e.contains(&Effect::StopRingtone));
+            assert!(!e.iter().any(|x| matches!(x, Effect::NotifyMissed { .. })));
+            assert_eq!(h.m.snapshot().call, CallView::Idle);
+        }
+    }
+
+    #[test]
+    fn cancel_other_call_ignored() {
+        let mut h = H::new();
+        h.ringing(ID, 0);
+        assert_eq!(h.cancel("other", CancelWhy::Declined, 100), vec![]);
+        assert!(matches!(h.m.snapshot().call, CallView::Ringing { .. }));
+        let mut h = H::new();
+        assert_eq!(h.cancel(ID, CancelWhy::Declined, 100), vec![]);
+    }
+
+    #[test]
+    fn enter_guard_blocks_early_enter() {
+        let mut h = H::new();
+        h.ringing(ID, 0);
+        assert_eq!(
+            h.m.handle(Input::UserAccept { via_key: true }, h.at(499)),
+            vec![]
+        );
+        assert!(matches!(h.m.snapshot().call, CallView::Ringing { .. }));
+        assert_eq!(
+            h.m.handle(Input::UserAccept { via_key: true }, h.at(500)),
+            vec![Effect::SendAccept(ID.into()), Effect::StopRingtone]
+        );
+        assert_eq!(h.m.snapshot().call, CallView::Connecting);
+    }
+
+    #[test]
+    fn click_accept_allowed_early() {
+        let mut h = H::new();
+        h.ringing(ID, 0);
+        assert_eq!(
+            h.m.handle(Input::UserAccept { via_key: false }, h.at(10)),
+            vec![Effect::SendAccept(ID.into()), Effect::StopRingtone]
+        );
+    }
+
+    #[test]
+    fn accept_ok_starts_audio() {
+        let mut h = H::new();
+        h.ringing(ID, 0);
+        h.m.handle(Input::UserAccept { via_key: false }, h.at(10));
+        assert_eq!(
+            h.m.handle(Input::AcceptResult(AcceptOutcome::Ok), h.at(20)),
+            vec![
+                Effect::StartAudio(ID.into()),
+                Effect::HideOverlay,
+                Effect::OpenCallWindow
+            ]
+        );
+        assert!(matches!(
+            h.m.snapshot().call,
+            CallView::InCall {
+                phase: Phase::Listening,
+                muted: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn accept_conflict_shows_elsewhere() {
+        let mut h = H::new();
+        h.ringing(ID, 0);
+        h.m.handle(Input::UserAccept { via_key: false }, h.at(10));
+        let e = h.m.handle(
+            Input::AcceptResult(AcceptOutcome::AnsweredElsewhere),
+            h.at(20),
+        );
+        assert!(!e.iter().any(|x| matches!(x, Effect::StartAudio(_))));
+        assert_eq!(note(&h), Some(NOTE_ELSEWHERE));
+        assert_eq!(h.tick(2019, 1), vec![]);
+        assert_eq!(h.tick(2020, 1), vec![Effect::HideOverlay]);
+    }
+
+    #[test]
+    fn cancel_during_accept_prevents_audio() {
+        let mut h = H::new();
+        h.ringing(ID, 0);
+        h.m.handle(Input::UserAccept { via_key: false }, h.at(10));
+        h.cancel(ID, CancelWhy::AnsweredElsewhere, 15);
+        assert_eq!(note(&h), Some(NOTE_ELSEWHERE));
+        // Ein spätes 200 startet kein Audio mehr.
+        let e = h.m.handle(Input::AcceptResult(AcceptOutcome::Ok), h.at(20));
+        assert!(!e.iter().any(|x| matches!(x, Effect::StartAudio(_))));
+        assert!(matches!(h.m.snapshot().call, CallView::Ringing { .. }));
+    }
+
+    #[test]
+    fn accept_gone_hides() {
+        let mut h = H::new();
+        h.ringing(ID, 0);
+        h.m.handle(Input::UserAccept { via_key: false }, h.at(10));
+        assert_eq!(
+            h.m.handle(Input::AcceptResult(AcceptOutcome::Gone), h.at(20)),
+            vec![Effect::HideOverlay]
+        );
+        assert_eq!(h.m.snapshot().call, CallView::Idle);
+    }
+
+    #[test]
+    fn decline_sends_and_hides() {
+        let mut h = H::new();
+        h.ringing(ID, 0);
+        assert_eq!(
+            h.m.handle(Input::UserDecline, h.at(10)),
+            vec![
+                Effect::SendDecline(ID.into()),
+                Effect::HideOverlay,
+                Effect::StopRingtone
+            ]
+        );
+        assert_eq!(h.m.snapshot().call, CallView::Idle);
+    }
+
+    #[test]
+    fn hangup_stops_audio() {
+        let mut h = H::new();
+        h.accept_ok();
+        assert_eq!(
+            h.m.handle(Input::UserHangup, h.at(100)),
+            vec![Effect::SendHangup, Effect::StopAudio]
+        );
+        assert!(matches!(h.m.snapshot().call, CallView::Ended { .. }));
+    }
+
+    #[test]
+    fn in_call_updates_and_end() {
+        let mut h = H::new();
+        h.accept_ok();
+        h.m.handle(
+            Input::AudioMsg(AudioServerMsg::State(Phase::Speaking)),
+            h.at(30),
+        );
+        assert_eq!(
+            h.m.handle(Input::UserMute(true), h.at(40)),
+            vec![Effect::SendMute(true)]
+        );
+        let tr = |text: &str, final_| {
+            Input::AudioMsg(AudioServerMsg::Transcript {
+                role: "assistant".into(),
+                text: text.into(),
+                final_,
+                interrupted: false,
+            })
+        };
+        h.m.handle(tr("Hal", false), h.at(50));
+        h.m.handle(tr("Hallo", true), h.at(60));
+        h.m.handle(tr("Wie", false), h.at(70));
+        let CallView::InCall {
+            phase,
+            transcript,
+            muted,
+            ..
+        } = h.m.snapshot().call
+        else {
+            panic!()
+        };
+        assert_eq!(phase, Phase::Speaking);
+        assert!(muted);
+        let texts: Vec<_> = transcript.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(texts, ["Hallo", "Wie"]);
+        h.m.handle(
+            Input::AudioMsg(AudioServerMsg::Bye("user_hung_up".into())),
+            h.at(80),
+        );
+        assert!(matches!(h.m.snapshot().call, CallView::Ended { .. }));
+        // Ein späteres Schließen ändert nichts mehr.
+        let before = h.m.snapshot().call;
+        h.m.handle(Input::AudioClosed, h.at(90));
+        assert_eq!(h.m.snapshot().call, before);
+    }
+
+    #[test]
+    fn audio_closed_ends_call() {
+        let mut h = H::new();
+        h.accept_ok();
+        h.m.handle(Input::AudioClosed, h.at(50));
+        assert_eq!(
+            h.m.snapshot().call,
+            CallView::Ended {
+                text: "Verbindung getrennt".into()
+            }
+        );
+    }
+
+    #[test]
+    fn reconnect_drops_ringing() {
+        let mut h = H::new();
+        h.ringing(ID, 0);
+        let e = h.m.handle(Input::Disconnected { stop: None }, h.at(100));
+        assert_eq!(e, vec![Effect::HideOverlay, Effect::StopRingtone]);
+        assert_eq!(h.m.snapshot().call, CallView::Idle);
+        assert!(matches!(h.m.snapshot().conn, ConnState::Backoff { .. }));
+    }
+
+    #[test]
+    fn backoff_then_connect_on_tick() {
+        let mut h = H::new();
+        h.m.handle(Input::Disconnected { stop: None }, h.at(0));
+        let ConnState::Backoff { retry_in } = h.m.snapshot().conn else {
+            panic!()
+        };
+        assert!(retry_in >= Duration::from_millis(800) && retry_in <= Duration::from_millis(1200));
+        assert_eq!(h.tick(700, 0), vec![]);
+        assert_eq!(h.tick(1300, 0), vec![Effect::Connect]);
+        assert_eq!(h.m.snapshot().conn, ConnState::Connecting);
+        assert_eq!(h.tick(1400, 0), vec![]);
+    }
+
+    #[test]
+    fn stop_codes_do_not_reconnect() {
+        for (stop, want) in [
+            (StopReason::Removed, ConnState::Removed),
+            (StopReason::Replaced, ConnState::Replaced),
+            (StopReason::BadProtocol, ConnState::Unauthorized),
+        ] {
+            let mut h = H::new();
+            let e =
+                h.m.handle(Input::Disconnected { stop: Some(stop) }, h.at(0));
+            assert!(!e.contains(&Effect::Connect));
+            assert_eq!(h.m.snapshot().conn, want);
+            assert_eq!(h.tick(120_000, 0), vec![]);
+        }
+        let mut h = H::new();
+        h.m.handle(Input::Unauthorized, h.at(0));
+        assert_eq!(h.m.snapshot().conn, ConnState::Unauthorized);
+        assert_eq!(h.tick(120_000, 0), vec![]);
+    }
+
+    #[test]
+    fn connected_sends_presence() {
+        let mut m = Machine::with_seed(1);
+        let t = Instant::now();
+        m.handle(
+            Input::Presence {
+                active: false,
+                dnd: true,
+            },
+            t,
+        );
+        assert_eq!(
+            m.handle(Input::Connected, t),
+            vec![Effect::SendPresence {
+                active: false,
+                dnd: true
+            }]
+        );
+        assert_eq!(m.snapshot().conn, ConnState::Connected);
+        assert_eq!(
+            m.handle(
+                Input::Presence {
+                    active: true,
+                    dnd: true
+                },
+                t
+            ),
+            vec![Effect::SendPresence {
+                active: true,
+                dnd: true
+            }]
+        );
+        assert_eq!(
+            m.handle(
+                Input::Presence {
+                    active: true,
+                    dnd: true
+                },
+                t
+            ),
+            vec![]
+        );
+        m.handle(Input::Disconnected { stop: None }, t);
+        assert_eq!(
+            m.handle(
+                Input::Presence {
+                    active: true,
+                    dnd: false
+                },
+                t
+            ),
+            vec![]
+        );
+    }
+
+    #[test]
+    fn connected_resets_backoff() {
+        let mut h = H::new();
+        for _ in 0..3 {
+            h.m.handle(Input::Disconnected { stop: None }, h.at(0));
+        }
+        h.m.handle(Input::Connected, h.at(0));
+        h.m.handle(Input::Disconnected { stop: None }, h.at(0));
+        let ConnState::Backoff { retry_in } = h.m.snapshot().conn else {
+            panic!()
+        };
+        assert!(retry_in <= Duration::from_millis(1200));
+    }
+
+    #[test]
+    fn wake_reconnects_immediately() {
+        let mut h = H::new();
+        h.m.handle(Input::Disconnected { stop: None }, h.at(0));
+        h.m.handle(Input::Disconnected { stop: None }, h.at(0));
+        assert_eq!(h.m.handle(Input::Sleep, h.at(10)), vec![Effect::Disconnect]);
+        h.m.handle(Input::Disconnected { stop: None }, h.at(11));
+        assert_eq!(h.tick(60_000, 0), vec![], "no reconnect while asleep");
+        assert_eq!(h.m.handle(Input::Wake, h.at(61_000)), vec![Effect::Connect]);
+        assert_eq!(h.m.snapshot().conn, ConnState::Connecting);
+        // Der Backoff beginnt nach dem Aufwachen wieder bei 1 s.
+        h.m.handle(Input::Disconnected { stop: None }, h.at(61_100));
+        let ConnState::Backoff { retry_in } = h.m.snapshot().conn else {
+            panic!()
+        };
+        assert!(retry_in <= Duration::from_millis(1200));
+    }
+
+    #[test]
+    fn wake_does_not_revive_stopped_connection() {
+        let mut h = H::new();
+        h.m.handle(
+            Input::Disconnected {
+                stop: Some(StopReason::Removed),
+            },
+            h.at(0),
+        );
+        assert_eq!(h.m.handle(Input::Wake, h.at(10)), vec![]);
+    }
+
+    #[test]
+    fn ringing_ignored_in_call() {
+        let mut h = H::new();
+        h.accept_ok();
+        assert_eq!(h.ringing("other", 100), vec![]);
+        assert!(matches!(h.m.snapshot().call, CallView::InCall { .. }));
+        assert_eq!(h.cancel("other", CancelWhy::Timeout, 110), vec![]);
+    }
+
+    #[test]
+    fn ringing_after_ended_works() {
+        let mut h = H::new();
+        h.accept_ok();
+        h.m.handle(Input::AudioClosed, h.at(50));
+        assert_eq!(
+            h.ringing("next", 100),
+            vec![Effect::ShowOverlay, Effect::StartRingtone]
+        );
+    }
+}

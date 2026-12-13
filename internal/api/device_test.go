@@ -237,10 +237,10 @@ func TestDeviceTestCallAndCallList(t *testing.T) {
 	}
 }
 
-func TestDeviceCannotSeeOtherDevicesCalls(t *testing.T) {
+func TestDeviceSeesAllCalls(t *testing.T) {
 	e := newDeviceEnv(t)
 	ctx := context.Background()
-	other, _, err := e.st.RegisterDevice(ctx, mustCode(t, e.st), "Anderes Handy")
+	other, _, err := e.st.RegisterDevice(ctx, mustCode(t, e.st), "Anderes Handy", store.KindAndroid)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,13 +249,13 @@ func TestDeviceCannotSeeOtherDevicesCalls(t *testing.T) {
 	if err := e.st.InsertCall(ctx, rec); err != nil {
 		t.Fatal(err)
 	}
-	e.do("GET", "/api/v1/devices/me/calls/"+rec.ID, nil, http.StatusNotFound, nil)
+	e.do("GET", "/api/v1/devices/me/calls/"+rec.ID, nil, http.StatusOK, nil)
 	var list struct {
 		Total int `json:"total"`
 	}
 	e.do("GET", "/api/v1/devices/me/calls", nil, http.StatusOK, &list)
-	if list.Total != 0 {
-		t.Fatalf("saw %d foreign calls", list.Total)
+	if list.Total != 1 {
+		t.Fatalf("saw %d calls, want 1", list.Total)
 	}
 	e.token = ""
 	e.do("GET", "/api/v1/devices/me/calls", nil, http.StatusUnauthorized, nil)

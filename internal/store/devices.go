@@ -7,9 +7,16 @@ import (
 	"time"
 )
 
+// Device kinds.
+const (
+	KindAndroid = "android"
+	KindDesktop = "desktop"
+)
+
 type Device struct {
 	ID           string     `json:"id"`
 	Name         string     `json:"name"`
+	Kind         string     `json:"kind"`
 	CreatedAt    time.Time  `json:"created_at"`
 	LastSeenAt   *time.Time `json:"last_seen_at"`
 	PushEndpoint string     `json:"push_endpoint,omitempty"`
@@ -20,14 +27,14 @@ type Device struct {
 	PushError    string     `json:"push_error,omitempty"`
 }
 
-const deviceCols = `id, name, created_at, last_seen_at, COALESCE(push_endpoint,''), COALESCE(push_p256dh,''),
+const deviceCols = `id, name, kind, created_at, last_seen_at, COALESCE(push_endpoint,''), COALESCE(push_p256dh,''),
 	COALESCE(push_auth,''), push_status, push_last_ok_at, COALESCE(push_error,'')`
 
 func scanDevice(sc interface{ Scan(...any) error }) (*Device, error) {
 	var d Device
 	var created int64
 	var seen, ok sql.NullInt64
-	if err := sc.Scan(&d.ID, &d.Name, &created, &seen, &d.PushEndpoint, &d.PushP256dh, &d.PushAuth,
+	if err := sc.Scan(&d.ID, &d.Name, &d.Kind, &created, &seen, &d.PushEndpoint, &d.PushP256dh, &d.PushAuth,
 		&d.PushStatus, &ok, &d.PushError); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
@@ -49,7 +56,7 @@ func (s *Store) CreatePairingCode(ctx context.Context, ttl time.Duration) (strin
 }
 
 // RegisterDevice consumes a pairing code and creates a device with a new token.
-func (s *Store) RegisterDevice(ctx context.Context, code, name string) (*Device, string, error) {
+func (s *Store) RegisterDevice(ctx context.Context, code, name, kind string) (*Device, string, error) {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, "", err
@@ -64,11 +71,17 @@ func (s *Store) RegisterDevice(ctx context.Context, code, name string) (*Device,
 	}
 	tok := RandomToken("ccd_")
 	id := NewID()
+	if kind == "" {
+		kind = KindAndroid
+	}
 	if name == "" {
 		name = "Android"
+		if kind == KindDesktop {
+			name = "Desktop"
+		}
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO devices (id, name, token_hash, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?)`,
-		id, name, Hash(tok), now(), now()); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO devices (id, name, kind, token_hash, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?)`,
+		id, name, kind, Hash(tok), now(), now()); err != nil {
 		return nil, "", err
 	}
 	if err := tx.Commit(); err != nil {

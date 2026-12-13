@@ -177,7 +177,7 @@ func (c *Call) Accept() bool {
 	c.detachedAt = time.Now() // grace period for the audio connection starts now
 	close(c.answered)
 	c.mu.Unlock()
-	c.m.st.MarkCallAnswered(context.Background(), c.ID)
+	c.m.st.MarkCallAnswered(context.Background(), c.ID, c.DeviceID)
 	c.m.log.Info("call answered", "call", c.ID)
 	c.m.publishCall(c)
 	return true

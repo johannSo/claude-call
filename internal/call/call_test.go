@@ -129,7 +129,7 @@ func newHarness(t *testing.T, mut func(*config.CallSettings)) *harness {
 	t.Cleanup(func() { st.Close() })
 	ctx := context.Background()
 	code, _, _ := st.CreatePairingCode(ctx, time.Minute)
-	dev, _, err := st.RegisterDevice(ctx, code, "phone")
+	dev, _, err := st.RegisterDevice(ctx, code, "phone", store.KindAndroid)
 	if err != nil {
 		t.Fatal(err)
 	}

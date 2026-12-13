@@ -8,17 +8,20 @@ import (
 )
 
 type CallRecord struct {
-	ID         string     `json:"id"`
-	DeviceID   string     `json:"device_id"`
-	DeviceName string     `json:"device_name"`
-	Source     string     `json:"source"` // mcp | test
-	ClientName string     `json:"client_name,omitempty"`
-	Reason     string     `json:"reason"`
-	Status     string     `json:"status"` // ringing | active | ended
-	EndReason  string     `json:"end_reason,omitempty"`
-	CreatedAt  time.Time  `json:"created_at"`
-	AnsweredAt *time.Time `json:"answered_at"`
-	EndedAt    *time.Time `json:"ended_at"`
+	ID         string `json:"id"`
+	DeviceID   string `json:"device_id"`
+	DeviceName string `json:"device_name"`
+	// DeviceID/DeviceName: target device if the call went to one specific device.
+	AnsweredBy     string     `json:"answered_by,omitempty"`
+	AnsweredByName string     `json:"answered_by_name,omitempty"`
+	Source         string     `json:"source"` // mcp | test
+	ClientName     string     `json:"client_name,omitempty"`
+	Reason         string     `json:"reason"`
+	Status         string     `json:"status"` // ringing | active | ended
+	EndReason      string     `json:"end_reason,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
+	AnsweredAt     *time.Time `json:"answered_at"`
+	EndedAt        *time.Time `json:"ended_at"`
 }
 
 type TranscriptLine struct {
@@ -35,8 +38,8 @@ func (s *Store) InsertCall(ctx context.Context, c *CallRecord) error {
 	return err
 }
 
-func (s *Store) MarkCallAnswered(ctx context.Context, id string) error {
-	_, err := s.DB.ExecContext(ctx, `UPDATE calls SET status = 'active', answered_at = ? WHERE id = ?`, now(), id)
+func (s *Store) MarkCallAnswered(ctx context.Context, id, deviceID string) error {
+	_, err := s.DB.ExecContext(ctx, `UPDATE calls SET status = 'active', answered_at = ?, answered_by = ? WHERE id = ?`, now(), deviceID, id)
 	return err
 }
 
@@ -53,14 +56,15 @@ func (s *Store) EndDanglingCalls(ctx context.Context) error {
 }
 
 const callCols = `c.id, c.device_id, COALESCE(d.name, ''), c.source, COALESCE(c.client_name,''), c.reason, c.status,
-	COALESCE(c.end_reason,''), c.created_at, c.answered_at, c.ended_at`
+	COALESCE(c.end_reason,''), c.created_at, c.answered_at, c.ended_at,
+	COALESCE(c.answered_by,''), COALESCE(a.name, '')`
 
 func scanCall(sc interface{ Scan(...any) error }) (*CallRecord, error) {
 	var c CallRecord
 	var created int64
 	var ans, end sql.NullInt64
 	if err := sc.Scan(&c.ID, &c.DeviceID, &c.DeviceName, &c.Source, &c.ClientName, &c.Reason, &c.Status,
-		&c.EndReason, &created, &ans, &end); err != nil {
+		&c.EndReason, &created, &ans, &end, &c.AnsweredBy, &c.AnsweredByName); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -73,7 +77,7 @@ func scanCall(sc interface{ Scan(...any) error }) (*CallRecord, error) {
 }
 
 func (s *Store) GetCall(ctx context.Context, id string) (*CallRecord, error) {
-	return scanCall(s.DB.QueryRowContext(ctx, `SELECT `+callCols+` FROM calls c LEFT JOIN devices d ON d.id = c.device_id WHERE c.id = ?`, id))
+	return scanCall(s.DB.QueryRowContext(ctx, `SELECT `+callCols+` FROM calls c LEFT JOIN devices d ON d.id = c.device_id LEFT JOIN devices a ON a.id = c.answered_by WHERE c.id = ?`, id))
 }
 
 func (s *Store) ListCalls(ctx context.Context, limit, offset int) ([]*CallRecord, int, error) {
@@ -81,31 +85,8 @@ func (s *Store) ListCalls(ctx context.Context, limit, offset int) ([]*CallRecord
 	if err := s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM calls`).Scan(&total); err != nil {
 		return nil, 0, err
 	}
-	rows, err := s.DB.QueryContext(ctx, `SELECT `+callCols+` FROM calls c LEFT JOIN devices d ON d.id = c.device_id
+	rows, err := s.DB.QueryContext(ctx, `SELECT `+callCols+` FROM calls c LEFT JOIN devices d ON d.id = c.device_id LEFT JOIN devices a ON a.id = c.answered_by
 		ORDER BY c.created_at DESC LIMIT ? OFFSET ?`, limit, offset)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer rows.Close()
-	out := []*CallRecord{}
-	for rows.Next() {
-		c, err := scanCall(rows)
-		if err != nil {
-			return nil, 0, err
-		}
-		out = append(out, c)
-	}
-	return out, total, rows.Err()
-}
-
-// ListCallsForDevice lists the calls of one device, newest first.
-func (s *Store) ListCallsForDevice(ctx context.Context, deviceID string, limit, offset int) ([]*CallRecord, int, error) {
-	var total int
-	if err := s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM calls WHERE device_id = ?`, deviceID).Scan(&total); err != nil {
-		return nil, 0, err
-	}
-	rows, err := s.DB.QueryContext(ctx, `SELECT `+callCols+` FROM calls c LEFT JOIN devices d ON d.id = c.device_id
-		WHERE c.device_id = ? ORDER BY c.created_at DESC LIMIT ? OFFSET ?`, deviceID, limit, offset)
 	if err != nil {
 		return nil, 0, err
 	}

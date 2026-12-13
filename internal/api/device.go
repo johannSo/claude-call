@@ -33,7 +33,7 @@ func (a *API) handleRegisterDevice(w http.ResponseWriter, r *http.Request) {
 	if len([]rune(name)) > 60 {
 		name = string([]rune(name)[:60])
 	}
-	d, tok, err := a.Store.RegisterDevice(r.Context(), strings.TrimSpace(req.Code), name)
+	d, tok, err := a.Store.RegisterDevice(r.Context(), strings.TrimSpace(req.Code), name, store.KindAndroid)
 	if err != nil {
 		writeErr(w, http.StatusUnauthorized, "Kopplungscode ungültig oder abgelaufen")
 		return
@@ -134,7 +134,7 @@ func (a *API) handleDeviceListCalls(w http.ResponseWriter, r *http.Request, d *s
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	calls, total, err := a.Store.ListCallsForDevice(r.Context(), d.ID, limit, max(0, offset))
+	calls, total, err := a.Store.ListCalls(r.Context(), limit, max(0, offset))
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -142,11 +142,11 @@ func (a *API) handleDeviceListCalls(w http.ResponseWriter, r *http.Request, d *s
 	writeJSON(w, http.StatusOK, map[string]any{"calls": calls, "total": total})
 }
 
-// handleDeviceGetCall returns one of the device's calls with its transcript.
+// handleDeviceGetCall returns a call with its transcript.
 func (a *API) handleDeviceGetCall(w http.ResponseWriter, r *http.Request, d *store.Device) {
 	id := r.PathValue("id")
 	rec, err := a.Store.GetCall(r.Context(), id)
-	if err != nil || rec.DeviceID != d.ID {
+	if err != nil {
 		writeErr(w, http.StatusNotFound, "Anruf nicht gefunden")
 		return
 	}

@@ -15,10 +15,12 @@ import (
 
 const (
 	eventsProtocol     = 1
-	eventsHelloTimeout = 10 * time.Second
 	eventsPingInterval = 20 * time.Second
 	eventsPongTimeout  = 10 * time.Second
 )
+
+// eventsHelloTimeout is how long a new connection may take to send hello (a variable for tests).
+var eventsHelloTimeout = 10 * time.Second
 
 // requireHeaderToken refuses requests without an Authorization header: the event
 // WebSocket does not take the device token from ?token=.
@@ -88,9 +90,14 @@ func (a *API) handleDeviceEvents(w http.ResponseWriter, r *http.Request, d *stor
 	ctx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
 	defer cancel()
 
-	helloCtx, helloCancel := context.WithTimeout(ctx, eventsHelloTimeout)
-	typ, data, err := conn.Read(helloCtx)
-	helloCancel()
+	// Not a deadline on the read: an expiring read context drops the socket without a close frame.
+	helloTimer := time.AfterFunc(eventsHelloTimeout, func() {
+		conn.Close(websocket.StatusPolicyViolation, "expected hello")
+	})
+	typ, data, err := conn.Read(ctx)
+	if !helloTimer.Stop() {
+		return // the timer is closing the connection
+	}
 	var hello struct {
 		T             string `json:"t"`
 		Protocol      int    `json:"protocol"`

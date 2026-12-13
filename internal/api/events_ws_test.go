@@ -278,3 +278,35 @@ func TestEventConnIgnoresPresenceAfterClose(t *testing.T) {
 		t.Fatalf("presence of replaced connection applied: %+v", s)
 	}
 }
+
+func TestEventsHelloTimeout(t *testing.T) {
+	saved := eventsHelloTimeout
+	eventsHelloTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { eventsHelloTimeout = saved })
+	e := newDeviceEnv(t)
+	tok, _ := e.pairSecond(store.KindDesktop)
+	conn, _, err := websocket.Dial(context.Background(), e.eventsURL(), &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": {"Bearer " + tok}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.CloseNow() })
+	if got := readEvents(conn).closed(t); got != websocket.StatusPolicyViolation {
+		t.Fatalf("close status = %v, want 1008", got)
+	}
+}
+
+func TestEventsFirstMessageNotHello(t *testing.T) {
+	e := newDeviceEnv(t)
+	tok, _ := e.pairSecond(store.KindDesktop)
+	conn, _, err := websocket.Dial(context.Background(), e.eventsURL(), &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": {"Bearer " + tok}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.CloseNow() })
+	sendEvent(t, conn, map[string]any{"t": "presence", "active": true, "dnd": false})
+	if got := readEvents(conn).closed(t); got != websocket.StatusPolicyViolation {
+		t.Fatalf("close status = %v, want 1008", got)
+	}
+}

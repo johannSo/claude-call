@@ -137,9 +137,11 @@ impl JitterBuffer {
 }
 
 impl Default for JitterBuffer {
-    /// 60 ms Vorpuffer, höchstens 120 ms.
+    /// 60 ms Vorpuffer, höchstens 80 ms (Spezifikation: 40 bis 80 ms). Der Server schickt
+    /// 120 ms im Voraus; was davon zu Beginn einer Äußerung über 80 ms hinausgeht, verwirft
+    /// der Puffer (die ältesten 40 ms), dafür ist die Verzögerung danach um 40 ms kürzer.
     fn default() -> Self {
-        Self::new(60, 120)
+        Self::new(60, 80)
     }
 }
 
@@ -216,9 +218,9 @@ mod tests {
         for i in 0..10 {
             jb.push(i, pkt(i));
         }
-        assert_eq!(jb.fill_ms(), 120);
-        // Die vier ältesten sind weg.
-        for i in 4..10 {
+        assert_eq!(jb.fill_ms(), 80);
+        // Die sechs ältesten sind weg.
+        for i in 6..10 {
             assert_eq!(jb.pop(), Popped::Packet(pkt(i)));
         }
         assert_eq!(jb.pop(), Popped::Conceal);
@@ -238,7 +240,7 @@ mod tests {
     #[test]
     fn jitter_stop_playback_clears() {
         let mut jb = JitterBuffer::default();
-        for i in 0..5 {
+        for i in 0..4 {
             jb.push(i, pkt(i));
         }
         assert_eq!(jb.pop(), Popped::Packet(pkt(0)));
@@ -246,11 +248,11 @@ mod tests {
         assert_eq!(jb.fill_ms(), 0);
         // Kein PLC nach bewusstem Abbruch, sondern Stille und neues Vorpuffern.
         assert_eq!(jb.pop(), Popped::Silence);
-        jb.push(5, pkt(5));
+        jb.push(4, pkt(4));
         assert_eq!(jb.pop(), Popped::Silence);
+        jb.push(5, pkt(5));
         jb.push(6, pkt(6));
-        jb.push(7, pkt(7));
-        assert_eq!(jb.pop(), Popped::Packet(pkt(5)));
+        assert_eq!(jb.pop(), Popped::Packet(pkt(4)));
     }
 
     /// Nach einem Leerlauf mit PLC kommen die fehlenden Pakete gesammelt nach.
@@ -271,7 +273,7 @@ mod tests {
             jb.push(seq, pkt(seq));
             seq += 1;
         }
-        assert_eq!(jb.fill_ms(), 120);
+        assert_eq!(jb.fill_ms(), 80);
         // Ab jetzt kommt pro Takt genau ein Paket.
         let mut pops = 0;
         while jb.fill_ms() > 60 {
@@ -304,7 +306,7 @@ mod tests {
             jb.push(seq, pkt(seq));
             seq += 1;
         }
-        assert_eq!(jb.fill_ms(), 120);
+        assert_eq!(jb.fill_ms(), 80);
     }
 
     #[test]

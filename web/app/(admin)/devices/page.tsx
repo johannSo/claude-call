@@ -156,14 +156,16 @@ export default function DevicesPage() {
                     <div className="sub">Zuletzt online {ago(d.last_seen_at)}</div>
                   </div>
                   <div className="row-actions">
+                    {d.kind !== "desktop" && (
+                      <button
+                        disabled={!d.push_endpoint}
+                        onClick={() => act(() => api(`/devices/${d.id}/test-push`, { method: "POST" }), "Test-Push gesendet")}
+                      >
+                        Test-Push
+                      </button>
+                    )}
                     <button
-                      disabled={!d.push_endpoint}
-                      onClick={() => act(() => api(`/devices/${d.id}/test-push`, { method: "POST" }), "Test-Push gesendet")}
-                    >
-                      Test-Push
-                    </button>
-                    <button
-                      disabled={!d.push_endpoint || d.in_call}
+                      disabled={(d.kind === "desktop" ? !d.connected : !d.push_endpoint) || d.in_call}
                       onClick={() => act(() => api(`/devices/${d.id}/test-call`, { method: "POST" }), "Gerät klingelt")}
                     >
                       Testanruf

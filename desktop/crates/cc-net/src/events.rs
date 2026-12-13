@@ -6,7 +6,7 @@ use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 use url::Url;
 
-use crate::{NetError, connect_ws, ws_request};
+use crate::{NetError, WS_CONNECT_TIMEOUT, connect_ws, ws_request};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum EventsMsg {
@@ -48,8 +48,14 @@ pub async fn run_events(
     };
 
     let (active, dnd) = *presence_rx.borrow_and_update();
-    let greeted = ws.send(Message::text(hello(client_version))).await.is_ok()
-        && ws.send(Message::text(presence(active, dnd))).await.is_ok();
+    let greeting = async {
+        ws.send(Message::text(hello(client_version))).await?;
+        ws.send(Message::text(presence(active, dnd))).await
+    };
+    let greeted = matches!(
+        tokio::time::timeout(WS_CONNECT_TIMEOUT, greeting).await,
+        Ok(Ok(()))
+    );
     if !greeted {
         let _ = out.send(closed(None)).await;
         return;

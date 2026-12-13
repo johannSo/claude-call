@@ -6,11 +6,13 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 use url::Url;
 
-use crate::{NetError, connect_ws, ws_request};
+use crate::{NetError, WS_CONNECT_TIMEOUT, connect_ws, ws_request};
 
 const OUT_QUEUE: usize = 256;
 const IN_QUEUE: usize = 256;
 const KEEPALIVE: Duration = Duration::from_secs(15);
+/// Der Server pingt alle 10 s; kommt 30 s lang nichts an, gilt die Verbindung als tot.
+const READ_INACTIVITY: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AudioIn {
@@ -71,9 +73,11 @@ pub async fn connect_audio(
     let req = ws_request(&base, &path, &token)?;
     let ws = connect_ws(req).await?;
     let (mut sink, mut stream) = ws.split();
-    sink.send(Message::text(audio_hello()))
-        .await
-        .map_err(|e| NetError::Io(e.to_string()))?;
+    match tokio::time::timeout(WS_CONNECT_TIMEOUT, sink.send(Message::text(audio_hello()))).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(NetError::Io(e.to_string())),
+        Err(_) => return Err(NetError::Io("timeout".into())),
+    }
 
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(OUT_QUEUE);
     let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel::<Message>();
@@ -105,7 +109,8 @@ pub async fn connect_audio(
 
     // Lesen: Binär sind Opus-Frames, Text ist Steuerung.
     tokio::spawn(async move {
-        while let Some(msg) = stream.next().await {
+        // Jede empfangene Nachricht, auch ein Ping, verlängert die Frist.
+        while let Ok(Some(msg)) = tokio::time::timeout(READ_INACTIVITY, stream.next()).await {
             let item = match msg {
                 Ok(Message::Binary(b)) => AudioIn::Frame(b),
                 Ok(Message::Text(t)) => AudioIn::Msg(AudioServerMsg::parse(&t)),

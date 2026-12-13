@@ -96,12 +96,27 @@ pub fn accept_outcome(r: Result<(), NetError>) -> AcceptOutcome {
 
 impl Rest {
     pub fn new(base: Url, token: Option<String>) -> Rest {
+        Rest::with_timeouts(
+            base,
+            token,
+            Duration::from_secs(10),
+            Duration::from_secs(30),
+        )
+    }
+
+    /// Wie `new`, mit eigenen Zeitlimits für Verbindungsaufbau und ganze Anfrage.
+    pub fn with_timeouts(
+        base: Url,
+        token: Option<String>,
+        connect: Duration,
+        request: Duration,
+    ) -> Rest {
         Rest {
             base,
             token,
             client: reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(10))
-                .timeout(Duration::from_secs(30))
+                .connect_timeout(connect)
+                .timeout(request)
                 .build()
                 .expect("HTTP-Client"),
         }

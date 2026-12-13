@@ -410,3 +410,31 @@ async fn hangup_not_dropped_when_frame_queue_full() {
     assert_eq!(tx.send_mute(true), Ok(()));
     assert_eq!(tx.send_hangup(), Ok(()));
 }
+
+#[tokio::test]
+async fn rest_request_timeout_is_io_timeout() {
+    // Nimmt die Anfrage an, antwortet aber nie.
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = Url::parse(&format!("http://{}", l.local_addr().unwrap())).unwrap();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok(conn) = l.accept().await {
+            held.push(conn);
+        }
+    });
+    let rest = Rest::with_timeouts(
+        base,
+        Some("t".into()),
+        Duration::from_millis(200),
+        Duration::from_millis(200),
+    );
+    assert_eq!(rest.accept("c1").await, Err(NetError::Io("timeout".into())));
+}
+
+#[tokio::test(start_paused = true)]
+async fn audio_reader_times_out_when_silent() {
+    let (base, _seen) = start().await;
+    // "stall" schickt nichts und liest nichts.
+    let (_tx, mut rx) = connect_audio(base, "tok".into(), "stall").await.unwrap();
+    assert_eq!(rx.recv().await, AudioIn::Closed);
+}

@@ -7,10 +7,10 @@
 #
 #   desktop/scripts/soak.sh [--hours H] [--interval SEKUNDEN]
 #
-# Das Skript fasst weder den echten Schlüsselbund, die echte Konfiguration, die echte
-# D-Bus-Sitzung noch den Produktivserver an: HOME, XDG_*, der Bus und das Datenverzeichnis liegen
-# in einem Wegwerf-Verzeichnis, und der Bus hat keine Dienst-Verzeichnisse (keine Aktivierung
-# von gnome-keyring & Co.).
+# Das Skript fasst weder den echten Schlüsselbund, die echte Konfiguration, die echten D-Busse
+# (Session und System) noch den Produktivserver an: HOME, XDG_*, der Bus und das
+# Datenverzeichnis liegen in einem Wegwerf-Verzeichnis, und der Bus hat keine
+# Dienst-Verzeichnisse (keine Aktivierung von gnome-keyring & Co.).
 set -euo pipefail
 
 HOURS=2
@@ -19,7 +19,7 @@ while (($#)); do
   case $1 in
     --hours) HOURS=${2:?--hours braucht einen Wert}; shift 2 ;;
     --interval) INTERVAL=${2:?--interval braucht einen Wert}; shift 2 ;;
-    -h | --help) sed -n 2,12p "$0"; exit 0 ;;
+    -h | --help) sed -n 2,13p "$0"; exit 0 ;;
     *) echo "Unbekannte Option: $1" >&2; exit 2 ;;
   esac
 done
@@ -81,7 +81,10 @@ export XDG_STATE_HOME=$TMP/home/.local/state
 export XDG_RUNTIME_DIR=$TMP/runtime
 export DBUS_SESSION_BUS_ADDRESS=$BUS_ADDR
 export CLAUDE_CALL_FAKE_AUDIO=1
-unset WAYLAND_DISPLAY DISPLAY DBUS_SYSTEM_BUS_ADDRESS
+# Auch der System-Bus ist der private: so nimmt der Client keine Ruhezustand-Sperre bei logind
+# und liest nicht die Bildschirmsperre der echten Sitzung.
+export DBUS_SYSTEM_BUS_ADDRESS=$BUS_ADDR
+unset WAYLAND_DISPLAY DISPLAY XDG_SESSION_ID
 
 # --- Server ------------------------------------------------------------------------------
 PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')

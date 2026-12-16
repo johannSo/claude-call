@@ -1,4 +1,4 @@
-import type { CallRecord } from "./types";
+import type { CallRecord, LiveCall } from "./types";
 
 const rtf = new Intl.RelativeTimeFormat("de", { numeric: "auto" });
 const dtf = new Intl.DateTimeFormat("de-DE", { dateStyle: "medium", timeStyle: "short" });
@@ -32,25 +32,36 @@ export function bytes(n: number): string {
   return `${Math.round(n / 1e3)} kB`;
 }
 
-export const endReasonText: Record<string, string> = {
-  assistant_hung_up: "Claude hat aufgelegt",
+const endReasons: Record<string, string> = {
+  assistant_hung_up: "{agent} hat aufgelegt",
   user_hung_up: "Du hast aufgelegt",
   declined: "Abgelehnt",
   no_answer: "Nicht angenommen",
   connection_lost: "Verbindung abgebrochen",
-  orphaned: "Claude hat nicht mehr geantwortet",
+  orphaned: "{agent} hat nicht mehr geantwortet",
   admin_hung_up: "Im Browser beendet",
   push_failed: "Push fehlgeschlagen",
   server_shutdown: "Server neu gestartet",
   server_restart: "Server neu gestartet",
 };
 
-export const phaseText: Record<string, string> = {
-  speaking: "Claude spricht",
-  listening: "Hört dir zu",
-  thinking: "Claude denkt nach",
-  "": "Verbindet",
-};
+export function endReasonText(c: CallRecord): string {
+  const r = c.end_reason ?? "";
+  return (endReasons[r] ?? r).replace("{agent}", c.agent_name);
+}
+
+export function phaseText(c: LiveCall): string {
+  switch (c.phase) {
+    case "speaking":
+      return `${c.agent_name} spricht`;
+    case "listening":
+      return "Hört dir zu";
+    case "thinking":
+      return `${c.agent_name} denkt nach`;
+    default:
+      return "Verbindet";
+  }
+}
 
 // answeredOn names the device that answered a call. Older calls only know the one device they
 // rang on; a device that answered and was removed since has no name any more.

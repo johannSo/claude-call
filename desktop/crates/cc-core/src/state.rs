@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 
 use crate::backoff::Backoff;
-use crate::protocol::{AudioServerMsg, CancelWhy, Phase, ServerEvent, StopReason};
+use crate::protocol::{Agent, AudioServerMsg, CancelWhy, Phase, ServerEvent, StopReason};
 
 /// So lange nach dem Erscheinen des Overlays (`Input::OverlayShown`) wird ein Enter ignoriert.
 pub const ENTER_GUARD: Duration = Duration::from_millis(500);
@@ -98,6 +98,7 @@ pub enum Effect {
     },
     NotifyMissed {
         call_id: String,
+        agent: Agent,
         reason: String,
     },
     OpenCallWindow,
@@ -163,6 +164,8 @@ pub struct PresenceState {
 pub struct Snapshot {
     pub conn: ConnState,
     pub call: CallView,
+    /// Wer im aktuellen (oder zuletzt beendeten) Anruf dran ist.
+    pub agent: Agent,
     pub presence: PresenceState,
 }
 
@@ -226,6 +229,8 @@ pub struct Machine {
     rng: u64,
     presence: PresenceState,
     call: Call,
+    /// Anrufer des laufenden Anrufs; gilt, bis der nächste klingelt.
+    agent: Agent,
     last_now: Option<Instant>,
 }
 
@@ -261,6 +266,7 @@ impl Machine {
                 dnd: false,
             },
             call: Call::Idle,
+            agent: Agent::default(),
             last_now: None,
         }
     }
@@ -341,6 +347,7 @@ impl Machine {
         Snapshot {
             conn,
             call,
+            agent: self.agent.clone(),
             presence: self.presence,
         }
     }
@@ -612,6 +619,7 @@ impl Machine {
                 fx.push(Effect::StopRingtone);
                 fx.push(Effect::NotifyMissed {
                     call_id: call_id.clone(),
+                    agent: self.agent.clone(),
                     reason: reason.clone(),
                 });
                 self.call = Call::Idle;
@@ -630,10 +638,12 @@ impl Machine {
         match ev {
             ServerEvent::Ringing {
                 call_id,
+                agent,
                 reason,
                 expires_at,
             } => {
                 if expires_at > now_utc && matches!(self.call, Call::Idle | Call::Ended { .. }) {
+                    self.agent = agent;
                     self.call = Call::Ringing {
                         call_id,
                         reason,
@@ -659,6 +669,7 @@ impl Machine {
                             fx.push(Effect::HideOverlay);
                             fx.push(Effect::NotifyMissed {
                                 call_id,
+                                agent: self.agent.clone(),
                                 reason: reason.clone(),
                             });
                             self.call = Call::Idle;
@@ -858,6 +869,7 @@ mod tests {
         fn ringing(&mut self, id: &str, ms: u64) -> Vec<Effect> {
             let ev = ServerEvent::Ringing {
                 call_id: id.into(),
+                agent: codex(),
                 reason: "Build fertig".into(),
                 expires_at: self.utc0 + chrono::Duration::seconds(30),
             };
@@ -894,6 +906,10 @@ mod tests {
         }
     }
 
+    fn codex() -> Agent {
+        Agent::new("codex", "Codex")
+    }
+
     fn note(h: &H) -> Option<&'static str> {
         match h.m.snapshot().call {
             CallView::Ringing { note, .. } => note,
@@ -919,6 +935,27 @@ mod tests {
     }
 
     #[test]
+    fn caller_stays_until_next_ring() {
+        let mut h = H::new();
+        assert_eq!(h.m.snapshot().agent, Agent::default());
+        h.accept_ok();
+        assert_eq!(h.m.snapshot().agent, codex());
+        // Ein zweiter Anruf während des Gesprächs ändert nichts am Anrufer.
+        let ev = ServerEvent::Ringing {
+            call_id: "c9".into(),
+            agent: Agent::new("gemini", "Gemini"),
+            reason: "x".into(),
+            expires_at: h.utc0 + chrono::Duration::seconds(30),
+        };
+        let now_utc = h.utc0;
+        h.m.handle(Input::Event { ev, now_utc }, h.at(30));
+        assert_eq!(h.m.snapshot().agent, codex());
+        h.m.handle(Input::UserHangup, h.at(40));
+        assert!(matches!(h.m.snapshot().call, CallView::Ended { .. }));
+        assert_eq!(h.m.snapshot().agent, codex());
+    }
+
+    #[test]
     fn duplicate_ringing_no_effects() {
         let mut h = H::new();
         h.ringing(ID, 0);
@@ -937,6 +974,7 @@ mod tests {
                 Effect::StopRingtone,
                 Effect::NotifyMissed {
                     call_id: ID.into(),
+                    agent: codex(),
                     reason: "Build fertig".into()
                 }
             ]
@@ -968,6 +1006,7 @@ mod tests {
         let e = h.cancel(ID, CancelWhy::Timeout, 100);
         assert!(e.contains(&Effect::NotifyMissed {
             call_id: ID.into(),
+            agent: codex(),
             reason: "Build fertig".into()
         }));
         assert!(e.contains(&Effect::HideOverlay) && e.contains(&Effect::StopRingtone));
@@ -1401,6 +1440,7 @@ mod tests {
         for secs in [30, 31] {
             let ev = ServerEvent::Ringing {
                 call_id: ID.into(),
+                agent: codex(),
                 reason: "x".into(),
                 expires_at: h.utc0 + chrono::Duration::seconds(secs),
             };

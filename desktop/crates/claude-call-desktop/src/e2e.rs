@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use cc_audio::{FakeBackend, StreamInfo};
 use cc_core::config::Config;
-use cc_core::protocol::Phase;
+use cc_core::protocol::{Agent, Phase};
 use cc_core::state::{CallView, Snapshot};
 use serde_json::json;
 use url::Url;
@@ -71,7 +71,7 @@ impl UiSink for AutoAccept {
         }
         *self.last.lock().unwrap() = Some(s.clone());
     }
-    fn show_overlay(&self, _call_id: &str, _reason: &str, _note: Option<&str>) {
+    fn show_overlay(&self, _call_id: &str, _: &Agent, _reason: &str, _note: Option<&str>) {
         println!("Overlay: Anruf klingelt, nehme an");
         self.ctl.accept();
     }
@@ -79,7 +79,7 @@ impl UiSink for AutoAccept {
     fn open_call_window(&self) {
         println!("Anruffenster offen");
     }
-    fn notify_missed(&self, _: &str, reason: &str) {
+    fn notify_missed(&self, _: &str, _: &Agent, reason: &str) {
         println!("Verpasst: {reason}");
     }
     fn status(&self, text: &str) {

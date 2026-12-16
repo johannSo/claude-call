@@ -6,6 +6,8 @@
 //! `UiSink`-Variante für Rune) mit `AppHandle::update`/`OverlayHandle::update` herein.
 //! Aktionen der Oberfläche gehen als [`Command`] an den Controller.
 
+pub mod agent_logos;
+pub mod agent_mark;
 pub mod call_window;
 pub mod history;
 pub mod overlay;
@@ -20,6 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cc_core::config::Config;
+use cc_core::protocol::Agent;
 use cc_core::state::{CallView, ConnState, Snapshot};
 use rune::tok::{radius, space};
 use rune::{
@@ -319,8 +322,8 @@ pub fn main_key(s: &mut Main, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 fn demo_lines() -> Vec<call_window::Line> {
     use call_window::Line;
-    let l = |claude, text: &str, interrupted, partial| Line {
-        claude,
+    let l = |assistant, text: &str, interrupted, partial| Line {
+        assistant,
         text: text.into(),
         interrupted,
         partial,
@@ -353,6 +356,7 @@ fn scene_call(s: &mut Main, phase: CallPhase) {
     s.conn = ConnState::Connected;
     s.status = "Im Gespräch".into();
     s.call = CallVm {
+        agent: Agent::default(),
         phase,
         reason: "Build ist fertig, soll ich deployen?".into(),
         started: None,
@@ -363,9 +367,15 @@ fn scene_call(s: &mut Main, phase: CallPhase) {
 }
 
 fn demo_rows() -> Vec<HistoryRow> {
-    let r = |id: &str, time: &str, reason: &str, duration: &str, result: &str, on: Option<&str>| {
+    let r = |(agent, name): (&str, &str),
+             time: &str,
+             reason: &str,
+             duration: &str,
+             result: &str,
+             on: Option<&str>| {
         HistoryRow {
-            id: id.into(),
+            id: time.into(),
+            agent: Agent::new(agent, name),
             time: time.into(),
             reason: reason.into(),
             duration: duration.into(),
@@ -375,7 +385,7 @@ fn demo_rows() -> Vec<HistoryRow> {
     };
     vec![
         r(
-            "c1",
+            ("claude", "Claude"),
             "13.12. 14:05",
             "Build ist fertig, soll ich deployen?",
             "3:12",
@@ -383,7 +393,7 @@ fn demo_rows() -> Vec<HistoryRow> {
             Some("Laptop"),
         ),
         r(
-            "c2",
+            ("codex", "Codex"),
             "13.12. 11:40",
             "Die Tests schlagen auf dem CI-Server fehl, ich brauche eine Entscheidung zur Datenbank",
             "–",
@@ -391,7 +401,7 @@ fn demo_rows() -> Vec<HistoryRow> {
             Some("Pixel 9"),
         ),
         r(
-            "c3",
+            ("gemini", "Gemini"),
             "12.12. 18:22",
             "Frage zur Migration",
             "–",
@@ -399,15 +409,15 @@ fn demo_rows() -> Vec<HistoryRow> {
             None,
         ),
         r(
-            "c4",
+            ("cursor", "Cursor"),
             "12.12. 09:03",
             "Deploy abgeschlossen",
             "0:47",
-            "Claude hat aufgelegt",
+            "Cursor hat aufgelegt",
             Some("Laptop"),
         ),
         r(
-            "c5",
+            ("copilot", "GitHub Copilot"),
             "11.12. 16:55",
             "Review fertig",
             "–",
@@ -472,6 +482,10 @@ pub const SCENES: &[Scene] = &[
         s.call.secs = 0;
     }),
     ("call-speaking", |s| scene_call(s, CallPhase::Speaking)),
+    ("call-codex", |s| {
+        scene_call(s, CallPhase::Speaking);
+        s.call.agent = Agent::new("codex", "Codex");
+    }),
     ("call-listening", |s| scene_call(s, CallPhase::Listening)),
     ("call-thinking", |s| scene_call(s, CallPhase::Thinking)),
     ("call-muted", |s| {
@@ -586,12 +600,16 @@ impl RuneUi {
 pub fn post_missed(
     post: &dyn Fn(&rune_notify::Notification) -> bool,
     call_id: &str,
+    agent: &Agent,
     reason: &str,
 ) -> bool {
-    let n = rune_notify::Notification::new(format!("missed-{call_id}"), "Verpasster Anruf")
-        .body(format!("Claude hat angerufen: {reason}"))
+    let mut n = rune_notify::Notification::new(format!("missed-{call_id}"), "Verpasster Anruf")
+        .body(format!("{} hat angerufen: {reason}", agent.name))
         .action("history", "Verlauf öffnen")
         .info("call_id", call_id);
+    if let Some(logo) = agent_mark::notification_image(agent) {
+        n = n.avatar(logo);
+    }
     let ok = post(&n);
     if !ok {
         tracing::warn!("Benachrichtigung „Verpasster Anruf“ nicht gesendet: {reason}");
@@ -609,8 +627,9 @@ impl UiSink for RuneUi {
             if note.is_some() {
                 self.overlay.release_keys();
             }
-            let (reason, note) = (reason.clone(), note.map(str::to_string));
+            let (agent, reason, note) = (s.agent.clone(), reason.clone(), note.map(str::to_string));
             self.overlay.update(move |o, _| {
+                o.agent = agent;
                 o.reason = reason;
                 o.note = note;
             });
@@ -627,15 +646,17 @@ impl UiSink for RuneUi {
         }
     }
 
-    fn show_overlay(&self, call_id: &str, reason: &str, note: Option<&str>) {
+    fn show_overlay(&self, call_id: &str, agent: &Agent, reason: &str, note: Option<&str>) {
         // Erst den Inhalt dieses Anrufs, dann zeigen: sonst blitzt der vorige Grund auf.
-        let (id, reason, note) = (
+        let (id, agent, reason, note) = (
             call_id.to_string(),
+            agent.clone(),
             reason.to_string(),
             note.map(str::to_string),
         );
         self.overlay.update(move |o, _| {
             o.call_id = id;
+            o.agent = agent;
             o.reason = reason;
             o.note = note;
         });
@@ -662,8 +683,8 @@ impl UiSink for RuneUi {
         self.app.open();
     }
 
-    fn notify_missed(&self, call_id: &str, reason: &str) {
-        post_missed(&rune_notify::post, call_id, reason);
+    fn notify_missed(&self, call_id: &str, agent: &Agent, reason: &str) {
+        post_missed(&rune_notify::post, call_id, agent, reason);
     }
 
     fn status(&self, text: &str) {

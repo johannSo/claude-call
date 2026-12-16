@@ -68,6 +68,7 @@ var migrations = []string{
 	CREATE INDEX oauth_tokens_grant ON oauth_tokens(grant_id);`,
 	`ALTER TABLE devices ADD COLUMN kind TEXT NOT NULL DEFAULT 'android';
 	ALTER TABLE calls ADD COLUMN answered_by TEXT;`,
+	`ALTER TABLE calls ADD COLUMN agent TEXT;`,
 }
 
 // Open opens (and migrates) the database at path.

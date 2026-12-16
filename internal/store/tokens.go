@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"time"
+
+	"github.com/johannSo/claude-call/internal/agent"
 )
 
 // --- static API tokens for /mcp ---
@@ -252,6 +254,8 @@ type OAuthGrant struct {
 	ID         string     `json:"id"`
 	ClientID   string     `json:"client_id"`
 	ClientName string     `json:"client_name"`
+	Agent      string     `json:"agent"`      // harness the client belongs to, see package agent
+	AgentName  string     `json:"agent_name"` // its name as shown to the user
 	Scope      string     `json:"scope"`
 	CreatedAt  time.Time  `json:"created_at"`
 	LastUsedAt *time.Time `json:"last_used_at"`
@@ -272,6 +276,8 @@ func (s *Store) ListGrants(ctx context.Context) ([]OAuthGrant, error) {
 		if err := rows.Scan(&g.ID, &g.ClientID, &g.ClientName, &g.Scope, &c, &u); err != nil {
 			return nil, err
 		}
+		a := agent.Identify(g.ClientName)
+		g.Agent, g.AgentName = a.ID, a.Name
 		g.CreatedAt = time.Unix(c, 0).UTC()
 		g.LastUsedAt = ts(u)
 		out = append(out, g)

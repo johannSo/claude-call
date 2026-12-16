@@ -105,6 +105,7 @@ mod tests {
         Snapshot {
             conn,
             call,
+            agent: Default::default(),
             presence: PresenceState {
                 active: true,
                 dnd: false,

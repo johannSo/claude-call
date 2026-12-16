@@ -292,6 +292,8 @@ func TestConversationOverMCPWithOAuth(t *testing.T) {
 			Status     string `json:"status"`
 			EndReason  string `json:"end_reason"`
 			ClientName string `json:"client_name"`
+			Agent      string `json:"agent"`
+			AgentName  string `json:"agent_name"`
 		} `json:"call"`
 		Transcript []struct{ Role, Text string } `json:"transcript"`
 	}
@@ -301,6 +303,9 @@ func TestConversationOverMCPWithOAuth(t *testing.T) {
 	}
 	if detail.Call.ClientName != "Claude Code (test)" {
 		t.Errorf("client name %q", detail.Call.ClientName)
+	}
+	if detail.Call.Agent != "claude" || detail.Call.AgentName != "Claude" {
+		t.Errorf("agent %q %q", detail.Call.Agent, detail.Call.AgentName)
 	}
 	for _, l := range detail.Transcript {
 		t.Logf("transcript  %-9s %s", l.Role+":", l.Text)
@@ -315,9 +320,10 @@ func TestConversationOverMCPWithOAuth(t *testing.T) {
 	var grants []struct {
 		ID         string `json:"id"`
 		ClientName string `json:"client_name"`
+		Agent      string `json:"agent"`
 	}
 	e.do("GET", "/api/v1/oauth/grants", nil, &grants)
-	if len(grants) != 1 {
+	if len(grants) != 1 || grants[0].Agent != "claude" {
 		t.Fatalf("grants: %v", grants)
 	}
 	e.do("DELETE", "/api/v1/oauth/grants/"+grants[0].ID, nil, nil)
@@ -335,7 +341,7 @@ func TestDeclinedAndNoAnswer(t *testing.T) {
 	}
 	e.do("POST", "/api/v1/mcp-tokens", map[string]string{"name": "ci"}, &tok)
 	hc := &http.Client{Transport: bearerRT{tok.Secret}}
-	client := mcp.NewClient(&mcp.Implementation{Name: "e2e-static", Version: "1"}, nil)
+	client := mcp.NewClient(&mcp.Implementation{Name: "codex-mcp-client", Version: "1"}, nil)
 	sess, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: e.url + "/mcp", HTTPClient: hc}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -346,6 +352,10 @@ func TestDeclinedAndNoAnswer(t *testing.T) {
 	r := callTool(t, ctx, sess, "call_user", map[string]any{"reason": "Test", "opening": "Hallo"})
 	if r["status"] != "declined" {
 		t.Fatalf("want declined: %v", r)
+	}
+	// The token is called "ci", but the handshake says who is calling.
+	if p := phone.Pushes(); p[0]["agent"] != "codex" || p[0]["agent_name"] != "Codex" {
+		t.Errorf("incoming_call does not name Codex: %v", p[0])
 	}
 
 	// No answer: shorten ring timeout.

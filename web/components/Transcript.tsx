@@ -3,9 +3,8 @@
 import { useEffect, useRef } from "react";
 import type { TranscriptLine } from "@/lib/types";
 
-const who = { user: "Du", assistant: "Claude", system: "System" } as const;
-
-export default function Transcript({ lines, autoscroll = false }: { lines: TranscriptLine[]; autoscroll?: boolean }) {
+export default function Transcript({ lines, agent, autoscroll = false }: { lines: TranscriptLine[]; agent: string; autoscroll?: boolean }) {
+  const who = { user: "Du", assistant: agent, system: "System" };
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (autoscroll && ref.current) ref.current.scrollTop = ref.current.scrollHeight;

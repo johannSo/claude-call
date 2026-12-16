@@ -8,6 +8,9 @@ export interface LiveCall {
   reason: string;
   source: "mcp" | "test";
   client_name?: string;
+  /** Harness that calls ("claude", "codex", … or "other", "test") and its name. */
+  agent: string;
+  agent_name: string;
   status: "ringing" | "active" | "ended";
   phase: Phase;
   end_reason?: string;
@@ -24,6 +27,9 @@ export interface CallRecord {
   answered_by_name?: string;
   source: "mcp" | "test";
   client_name?: string;
+  /** Harness that calls ("claude", "codex", … or "other", "test") and its name. */
+  agent: string;
+  agent_name: string;
   reason: string;
   status: "ringing" | "active" | "ended";
   end_reason?: string;
@@ -128,6 +134,8 @@ export interface Grant {
   id: string;
   client_id: string;
   client_name: string;
+  agent: string;
+  agent_name: string;
   scope: string;
   created_at: string;
   last_used_at: string | null;

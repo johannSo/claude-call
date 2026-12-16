@@ -90,7 +90,7 @@ object CallColors {
     val control = Color(0x29FFFFFF)
     val controlActive = Color(0xFFF5ECE6)
     val bubbleUser = Color(0xFF3B2F27)
-    val bubbleClaude = Color(0x14FFFFFF)
+    val bubbleAgent = Color(0x14FFFFFF)
 }
 
 val Mono = TextStyle(fontFeatureSettings = "tnum")

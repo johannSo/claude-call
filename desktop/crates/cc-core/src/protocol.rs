@@ -3,6 +3,32 @@ use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// Wer anruft (Claude, Codex, Gemini, …). Der Server erkennt das am MCP-Client; `id` wählt das
+/// Logo, `name` steht in den Texten. Ältere Server schicken beides nicht, dann ist es Claude.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Agent {
+    #[serde(rename = "agent")]
+    pub id: String,
+    #[serde(rename = "agent_name")]
+    pub name: String,
+}
+
+impl Agent {
+    pub fn new(id: &str, name: &str) -> Agent {
+        Agent {
+            id: id.into(),
+            name: name.into(),
+        }
+    }
+}
+
+impl Default for Agent {
+    fn default() -> Self {
+        Agent::new("claude", "Claude")
+    }
+}
+
 // ---- Event-WebSocket ----
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -11,6 +37,8 @@ pub enum ServerEvent {
     #[serde(rename = "call.ringing")]
     Ringing {
         call_id: String,
+        #[serde(flatten)]
+        agent: Agent,
         #[serde(default)]
         reason: String,
         expires_at: DateTime<Utc>,
@@ -203,6 +231,8 @@ pub struct CallRecord {
     pub source: String,
     #[serde(default)]
     pub client_name: Option<String>,
+    #[serde(flatten)]
+    pub agent: Agent,
     pub reason: String,
     pub status: String,
     #[serde(default)]
@@ -244,10 +274,22 @@ mod tests {
             ev,
             ServerEvent::Ringing {
                 call_id: "c1".into(),
+                agent: Agent::default(),
                 reason: "Build fertig".into(),
                 expires_at: "2026-12-13T10:00:30Z".parse().unwrap(),
             }
         );
+    }
+
+    #[test]
+    fn parses_ringing_agent() {
+        let ev = ServerEvent::parse(
+            r#"{"t":"call.ringing","call_id":"c1","agent":"codex","agent_name":"Codex","reason":"x","expires_at":"2026-12-13T10:00:30Z"}"#,
+        );
+        let ServerEvent::Ringing { agent, .. } = ev else {
+            panic!("{ev:?}")
+        };
+        assert_eq!(agent, Agent::new("codex", "Codex"));
     }
 
     #[test]
@@ -392,5 +434,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rec.client_name, None);
+        // Ein Server ohne Angabe kennt nur Claude.
+        assert_eq!(rec.agent, Agent::new("claude", "Claude"));
+        let rec: CallRecord = serde_json::from_str(
+            r#"{"id":"c3","source":"mcp","agent":"other","agent_name":"Mein Agent","reason":"","status":"ended","created_at":"2026-12-13T10:00:00Z"}"#,
+        )
+        .unwrap();
+        assert_eq!(rec.agent, Agent::new("other", "Mein Agent"));
     }
 }

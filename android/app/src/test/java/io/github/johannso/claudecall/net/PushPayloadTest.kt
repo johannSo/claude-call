@@ -19,6 +19,14 @@ class PushPayloadTest {
     }
 
     @Test
+    fun incomingCallNamesTheAgent() {
+        val p = PushPayload.parse("""{"type":"incoming_call","call_id":"a","agent":"codex","agent_name":"Codex"}""") as PushPayload.IncomingCall
+        assertEquals(Agent("codex", "Codex"), p.agent)
+        // Servers that do not send it only know Claude.
+        assertEquals(Agent.Claude, (PushPayload.parse("""{"type":"incoming_call","call_id":"a"}""") as PushPayload.IncomingCall).agent)
+    }
+
+    @Test
     fun cancelCall() {
         val p = PushPayload.parse("""{"type":"cancel_call","call_id":"abc","reason":"no_answer","expires_at":"0001-01-01T00:00:00Z","server_url":"http://x"}""")
         assertEquals(PushPayload.CancelCall("abc", "no_answer", "http://x"), p)

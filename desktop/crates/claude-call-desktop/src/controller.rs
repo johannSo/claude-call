@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use cc_audio::{AudioBackend, CallPipeline, CpalBackend, FakeBackend, Ringtone, StreamInfo};
 use cc_core::config::Config;
-use cc_core::protocol::{AudioServerMsg, CallDetail, CallRecord};
+use cc_core::protocol::{Agent, AudioServerMsg, CallDetail, CallRecord};
 use cc_core::state::{AcceptOutcome, CallView, ConnState, Effect, Input, Machine, Snapshot};
 use cc_net::NetError;
 use cc_net::audio_ws::{AudioIn, AudioTx};
@@ -136,12 +136,12 @@ pub enum Reply {
 /// Die Oberfläche. Die Methoden laufen in der Controller-Schleife und dürfen nicht blockieren.
 pub trait UiSink: Send {
     fn snapshot(&self, s: &Snapshot);
-    /// Overlay für `call_id` zeigen; `reason` und `note` gehören zu diesem Anruf (nicht zum
+    /// Overlay für `call_id` zeigen; `agent`, `reason` und `note` gehören zu diesem Anruf (nicht zum
     /// vorigen). Ist es auf dem Schirm, meldet die Oberfläche [`Command::OverlayShown`].
-    fn show_overlay(&self, call_id: &str, reason: &str, note: Option<&str>);
+    fn show_overlay(&self, call_id: &str, agent: &Agent, reason: &str, note: Option<&str>);
     fn hide_overlay(&self);
     fn open_call_window(&self);
-    fn notify_missed(&self, call_id: &str, reason: &str);
+    fn notify_missed(&self, call_id: &str, agent: &Agent, reason: &str);
     /// Statuszeile für Tray und `claude-call status`, nur bei Änderung.
     fn status(&self, _text: &str) {}
     /// Zweiter Start oder D-Bus `Show()`: Fenster nach vorn holen.
@@ -1196,17 +1196,24 @@ impl Controller {
     fn effect(&mut self, e: Effect) {
         tracing::debug!("Effekt: {e:?}");
         match e {
-            Effect::ShowOverlay => match self.machine.snapshot().call {
-                CallView::Ringing {
-                    call_id,
-                    reason,
-                    note,
-                } => self.ui.show_overlay(&call_id, &reason, note),
-                _ => self.ui.show_overlay("", "", None),
-            },
+            Effect::ShowOverlay => {
+                let s = self.machine.snapshot();
+                match s.call {
+                    CallView::Ringing {
+                        call_id,
+                        reason,
+                        note,
+                    } => self.ui.show_overlay(&call_id, &s.agent, &reason, note),
+                    _ => self.ui.show_overlay("", &s.agent, "", None),
+                }
+            }
             Effect::HideOverlay => self.ui.hide_overlay(),
             Effect::OpenCallWindow => self.ui.open_call_window(),
-            Effect::NotifyMissed { call_id, reason } => self.ui.notify_missed(&call_id, &reason),
+            Effect::NotifyMissed {
+                call_id,
+                agent,
+                reason,
+            } => self.ui.notify_missed(&call_id, &agent, &reason),
             Effect::StartRingtone => self.ringtone.start(self.settings.ringtone_volume),
             Effect::StopRingtone => self.ringtone.stop(),
             Effect::SendAccept(call_id) => {
@@ -1584,7 +1591,7 @@ impl UiSink for HeadlessUi {
                 let finals: Vec<_> = transcript.iter().filter(|t| t.final_).collect();
                 for t in finals.iter().skip(done) {
                     let who = if t.role == "assistant" {
-                        "Claude"
+                        s.agent.name.as_str()
                     } else {
                         "Du"
                     };
@@ -1600,8 +1607,11 @@ impl UiSink for HeadlessUi {
             _ => {}
         }
     }
-    fn show_overlay(&self, _call_id: &str, reason: &str, _note: Option<&str>) {
-        tracing::info!("Claude ruft an ({reason}) – annehmen mit `claude-call accept`");
+    fn show_overlay(&self, _call_id: &str, agent: &Agent, reason: &str, _note: Option<&str>) {
+        tracing::info!(
+            "{} ruft an ({reason}) – annehmen mit `claude-call accept`",
+            agent.name
+        );
     }
     fn hide_overlay(&self) {
         tracing::debug!("Overlay aus");
@@ -1609,8 +1619,8 @@ impl UiSink for HeadlessUi {
     fn open_call_window(&self) {
         tracing::info!("Gespräch angenommen");
     }
-    fn notify_missed(&self, _call_id: &str, reason: &str) {
-        tracing::info!("Verpasster Anruf: {reason}");
+    fn notify_missed(&self, _call_id: &str, agent: &Agent, reason: &str) {
+        tracing::info!("Verpasster Anruf von {}: {reason}", agent.name);
     }
     fn status(&self, text: &str) {
         // Der Countdown beim Neuverbinden soll das Log nicht fluten.
@@ -1935,10 +1945,10 @@ mod tests {
         fn snapshot(&self, s: &Snapshot) {
             *self.last.lock().unwrap() = Some(s.clone());
         }
-        fn show_overlay(&self, _call_id: &str, reason: &str, note: Option<&str>) {
+        fn show_overlay(&self, _call_id: &str, agent: &Agent, reason: &str, note: Option<&str>) {
             let mut log = self.log.lock().unwrap();
             log.push("show_overlay".into());
-            log.push(format!("overlay:{reason}:{note:?}"));
+            log.push(format!("overlay:{}:{reason}:{note:?}", agent.name));
         }
         fn hide_overlay(&self) {
             self.log.lock().unwrap().push("hide_overlay".into());
@@ -1946,7 +1956,7 @@ mod tests {
         fn open_call_window(&self) {
             self.log.lock().unwrap().push("open_call_window".into());
         }
-        fn notify_missed(&self, call_id: &str, _: &str) {
+        fn notify_missed(&self, call_id: &str, _: &Agent, _: &str) {
             self.log.lock().unwrap().push(format!("missed:{call_id}"));
         }
         fn status(&self, text: &str) {
@@ -2145,6 +2155,7 @@ mod tests {
     fn ringing(id: &str) -> EventsMsg {
         EventsMsg::Event(ServerEvent::Ringing {
             call_id: id.into(),
+            agent: Agent::new("codex", "Codex"),
             reason: "Build fertig".into(),
             expires_at: chrono::Utc::now() + chrono::Duration::seconds(60),
         })
@@ -2988,7 +2999,7 @@ mod tests {
         let conn = r.connected().await;
         conn.out.send(ringing("c1")).await.unwrap();
         until("Overlay mit Grund", || {
-            r.logged("overlay:Build fertig:None")
+            r.logged("overlay:Codex:Build fertig:None")
         })
         .await;
     }
@@ -3075,6 +3086,7 @@ mod tests {
         let snap = |conn, call| Snapshot {
             conn,
             call,
+            agent: Agent::default(),
             presence: PresenceState {
                 active: true,
                 dnd: false,

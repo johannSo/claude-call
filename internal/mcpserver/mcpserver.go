@@ -2,6 +2,7 @@
 package mcpserver
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/johannSo/claude-call/internal/agent"
 	"github.com/johannSo/claude-call/internal/call"
 )
 
@@ -101,18 +103,24 @@ func New(calls *call.Manager, version string, log *slog.Logger) *Server {
 
 func (s *Server) MCP() *mcp.Server { return s.mcp }
 
-func clientName(ctx context.Context, req *mcp.CallToolRequest) string {
+// clientNames returns the name the client is registered under (OAuth client or access token) and
+// what it calls itself in the MCP handshake.
+func clientNames(ctx context.Context, req *mcp.CallToolRequest) (registered, name, title string) {
 	if ti := auth.TokenInfoFromContext(ctx); ti != nil {
-		if n, ok := ti.Extra["client_name"].(string); ok && n != "" {
-			return n
-		}
+		registered, _ = ti.Extra["client_name"].(string)
 	}
 	if req != nil && req.Session != nil {
 		if p := req.Session.InitializeParams(); p != nil && p.ClientInfo != nil {
-			return p.ClientInfo.Name
+			name, title = p.ClientInfo.Name, p.ClientInfo.Title
 		}
 	}
-	return "MCP"
+	return registered, name, title
+}
+
+// caller returns the client name for the call log and the harness the apps show. The handshake
+// decides about the harness: an access token named "CI-Runner" says nothing about who uses it.
+func caller(registered, name, title string) (string, agent.Agent) {
+	return cmp.Or(registered, name, "MCP"), agent.Identify(name, title, registered)
 }
 
 // keepAlive sends progress notifications every 5 s while fn runs, if the client asked for progress.
@@ -143,7 +151,8 @@ func (s *Server) callUser(ctx context.Context, req *mcp.CallToolRequest, in Call
 	if in.Opening == "" {
 		return nil, CallUserOut{}, errors.New("opening is required")
 	}
-	c, err := s.calls.Start(ctx, call.StartOptions{Device: in.Device, Reason: in.Reason, Source: "mcp", ClientName: clientName(ctx, req)})
+	client, who := caller(clientNames(ctx, req))
+	c, err := s.calls.Start(ctx, call.StartOptions{Device: in.Device, Reason: in.Reason, Source: "mcp", ClientName: client, Agent: who})
 	switch {
 	case errors.Is(err, call.ErrBusy):
 		return nil, CallUserOut{Status: "busy", Message: "The user is already in a call."}, nil

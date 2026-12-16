@@ -51,7 +51,7 @@ class CallService : Service() {
                 if (shownStatus != CallStatus.RINGING) {
                     foreground(
                         CallNotifications.ID_INCOMING,
-                        graph.notifications.incoming(callId, st.reason, st.expiresAt, graph.ringtone),
+                        graph.notifications.incoming(callId, st.reason, st.agent, st.expiresAt, graph.ringtone),
                         ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL,
                     )
                 }
@@ -62,7 +62,7 @@ class CallService : Service() {
                         PackageManager.PERMISSION_GRANTED
                     val types = ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or
                         (if (mic) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0)
-                    val n = graph.notifications.ongoing(callId, st.reason, st.startedAt.takeIf { it > 0 } ?: System.currentTimeMillis())
+                    val n = graph.notifications.ongoing(callId, st.reason, st.agent, st.startedAt.takeIf { it > 0 } ?: System.currentTimeMillis())
                     if (!foreground(CallNotifications.ID_ONGOING, n, types) && mic) {
                         // Not allowed to use the microphone from here (app not visible): keep the call type.
                         foreground(CallNotifications.ID_ONGOING, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL)

@@ -1,5 +1,6 @@
-//! Overlay „Claude ruft an“: oben rechts, Ebene `Top`, Enter nimmt an, Esc lehnt ab.
+//! Overlay „Claude ruft an“ (oder wer sonst anruft, mit dessen Logo): oben rechts, Ebene `Top`, Enter nimmt an, Esc lehnt ab.
 
+use cc_core::protocol::Agent;
 use rune::tok::space;
 use rune::{
     Align, Cx, El, Key, KeyEvent, KeyPolicy, OverlayOptions, OverlaySpec, ScreenEdge, Tx,
@@ -7,7 +8,8 @@ use rune::{
 };
 
 use super::Act;
-use super::theme::{Tone, button, dot, font, palette};
+use super::agent_mark::mark;
+use super::theme::{Tone, button, font, palette};
 use crate::controller::Command;
 
 pub const ID: &str = "claude-call-incoming";
@@ -18,6 +20,7 @@ pub const HINT: &str = "Enter = annehmen · Esc = ablehnen";
 pub struct Incoming {
     /// Der Anruf, für den das Overlay gerade steht.
     pub call_id: String,
+    pub agent: Agent,
     pub reason: String,
     /// „Auf anderem Gerät angenommen“ statt der Knöpfe.
     pub note: Option<String>,
@@ -28,6 +31,7 @@ impl Incoming {
     pub fn new(act: Act) -> Self {
         Incoming {
             call_id: String::new(),
+            agent: Agent::default(),
             reason: String::new(),
             note: None,
             act,
@@ -52,27 +56,36 @@ pub fn view(s: &Incoming, cx: &mut Cx<Incoming>) -> El {
                 .key("top")
                 .w_full()
                 .center_y()
-                .gap(space::S2)
-                .child(dot(if s.note.is_some() { p.text2 } else { p.green }, 10.0))
+                .gap(space::S3)
+                .child(mark(&s.agent, 40.0))
                 .child(
-                    text("Claude ruft an")
-                        .key("headline")
-                        .font(font::TITLE)
-                        .color(p.text),
+                    col()
+                        .key("who")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(1.0)
+                        .child(
+                            text(format!("{} ruft an", s.agent.name))
+                                .key("headline")
+                                .font(font::TITLE)
+                                .color(p.text)
+                                .w_full()
+                                .truncate(),
+                        )
+                        .child(
+                            text(s.reason.clone())
+                                .key("reason")
+                                .font(font::BODY)
+                                .color(p.text2)
+                                .w_full()
+                                .wrap()
+                                .max_lines(2),
+                        ),
                 ),
         );
     match &s.note {
         None => {
             card = card
-                .child(
-                    text(s.reason.clone())
-                        .key("reason")
-                        .font(font::BODY)
-                        .color(p.text2)
-                        .w_full()
-                        .wrap()
-                        .max_lines(2),
-                )
                 .child(el().grow(1.0))
                 .child(
                     row()
@@ -105,31 +118,21 @@ pub fn view(s: &Incoming, cx: &mut Cx<Incoming>) -> El {
                 );
         }
         Some(note) => {
-            card = card
-                .child(
-                    text(s.reason.clone())
-                        .key("reason")
-                        .font(font::BODY)
-                        .color(p.text2)
-                        .w_full()
-                        .truncate(),
-                )
-                .child(el().grow(1.0))
-                .child(
-                    row()
-                        .key("note-box")
-                        .w_full()
-                        .h(36.0)
-                        .center()
-                        .radius(8.0)
-                        .fill(p.field)
-                        .child(
-                            text(note.clone())
-                                .key("note")
-                                .font(font::BUTTON)
-                                .color(p.text),
-                        ),
-                );
+            card = card.child(el().grow(1.0)).child(
+                row()
+                    .key("note-box")
+                    .w_full()
+                    .h(36.0)
+                    .center()
+                    .radius(8.0)
+                    .fill(p.field)
+                    .child(
+                        text(note.clone())
+                            .key("note")
+                            .font(font::BUTTON)
+                            .color(p.text),
+                    ),
+            );
         }
     }
     // Die Wurzel bleibt ohne Füllung, damit der Rest der Fläche durchsichtig ist.
@@ -165,6 +168,11 @@ pub fn spec() -> OverlaySpec<Incoming> {
         .scenes(&[
             ("ringing", |s| {
                 s.reason = "Der Build ist fertig. Soll ich auf Produktion deployen?".into();
+                s.note = None;
+            }),
+            ("ringing-codex", |s| {
+                s.agent = Agent::new("codex", "Codex");
+                s.reason = "Zwei Tests schlagen fehl. Soll ich sie anpassen oder den Code?".into();
                 s.note = None;
             }),
             ("elsewhere", |s| {

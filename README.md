@@ -47,6 +47,12 @@ claude mcp add --transport http --scope user claude-call http://192.168.1.20:808
   --header "Authorization: Bearer cct_…"
 ```
 
+### Codex, Gemini, Cursor und andere
+
+Der Server spricht MCP, also können auch andere Harnesses anrufen. Wer anruft, erkennt er am Namen, mit dem sich der Client meldet: Codex erscheint mit dem ChatGPT-Logo, Gemini, Cursor, GitHub Copilot und viele weitere mit ihrem eigenen, unbekannte Clients mit Name und Anfangsbuchstabe. Das gilt für Weboberfläche, Android- und Desktop-App.
+
+Ein weiteres Logo kommt als `web/public/agents/<id>.svg` ins Repo, der Client dazu in [`internal/agent`](internal/agent/). Danach erzeugt `go run ./cmd/agentlogos` die Dateien für Android und Desktop.
+
 ## Konfiguration
 
 | Variable | Standard | |

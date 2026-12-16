@@ -95,3 +95,41 @@ func TestMigrationKeepsExistingDevices(t *testing.T) {
 		t.Fatalf("device = %+v", d)
 	}
 }
+
+// Calls from before the agent was stored get it from the client name.
+func TestMigrationDerivesAgentOfOldCalls(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		migrations[0], migrations[1],
+		`CREATE TABLE schema_version (v INTEGER NOT NULL)`,
+		`INSERT INTO schema_version (v) VALUES (2)`,
+		`INSERT INTO calls (id, device_id, source, reason, status, client_name, created_at) VALUES
+			('c1', '', 'mcp', 'x', 'ended', 'Claude Code (claude-call)', 3),
+			('c2', '', 'test', 'x', 'ended', 'Echo-Bot', 2),
+			('c3', '', 'mcp', 'x', 'ended', NULL, 1)`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	calls, _, err := st.ListCalls(context.Background(), 10, 0)
+	if err != nil || len(calls) != 3 {
+		t.Fatalf("calls: %v, %v", calls, err)
+	}
+	for i, want := range [][2]string{{"claude", "Claude"}, {"test", "Echo-Bot"}, {"other", "KI-Assistent"}} {
+		if c := calls[i]; c.Agent != want[0] || c.AgentName != want[1] {
+			t.Errorf("%s: agent %q %q, want %v", c.ID, c.Agent, c.AgentName, want)
+		}
+	}
+}

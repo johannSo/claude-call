@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useEffect, useState } from "react";
+import AgentLogo from "@/components/AgentLogo";
 import Line from "@/components/Line";
 import { CodeBlock, ErrorNote, Loading, PageHead } from "@/components/ui";
 import { api, useApi, useEvents } from "@/lib/api";
@@ -152,11 +153,12 @@ export default function Overview() {
         ) : (
           <div className="rows">
             {recent.data?.calls.map((c) => (
-              <Link key={c.id} href={`/calls/view/?id=${c.id}`} className="row">
+              <Link key={c.id} href={`/calls/view/?id=${c.id}`} className="row with-logo">
+                <AgentLogo agent={c.agent} name={c.agent_name} />
                 <div>
                   <div className="title">{c.reason}</div>
                   <div className="sub">
-                    {ago(c.created_at)}, {c.source === "test" ? "Testanruf" : c.client_name || "Claude"}
+                    {ago(c.created_at)}, {c.source === "test" ? "Testanruf" : c.agent_name}
                   </div>
                 </div>
                 <span className="hint">
@@ -164,7 +166,7 @@ export default function Overview() {
                     ? "läuft"
                     : c.answered_at
                       ? duration(c.answered_at, c.ended_at)
-                      : endReasonText[c.end_reason ?? ""] ?? c.end_reason}
+                      : endReasonText(c)}
                 </span>
               </Link>
             ))}

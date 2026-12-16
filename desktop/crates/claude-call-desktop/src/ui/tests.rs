@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use cc_core::config::Config;
-use cc_core::protocol::CallRecord;
+use cc_core::protocol::{Agent, CallRecord};
 use rune::{App, AppSpec, ElementInfo, Env, Key, KeyEvent, Mods, Runtime};
 
 use super::call_window::{CallPhase, CallVm, Line};
@@ -50,7 +50,10 @@ fn key(k: Key) -> KeyEvent {
     }
 }
 
-fn overlay_runtime(note: Option<&str>) -> (Runtime<Incoming>, Arc<Mutex<Vec<Command>>>) {
+fn overlay_runtime(
+    agent: Agent,
+    note: Option<&str>,
+) -> (Runtime<Incoming>, Arc<Mutex<Vec<Command>>>) {
     let (act, log) = recorder();
     let note = note.map(str::to_string);
     let spec = AppSpec {
@@ -59,6 +62,7 @@ fn overlay_runtime(note: Option<&str>) -> (Runtime<Incoming>, Arc<Mutex<Vec<Comm
     };
     let app = App::new_with(spec, move || Incoming {
         call_id: "c1".into(),
+        agent,
         reason: "Build ist fertig, soll ich deployen?".into(),
         note,
         act,
@@ -70,7 +74,7 @@ fn overlay_runtime(note: Option<&str>) -> (Runtime<Incoming>, Arc<Mutex<Vec<Comm
 
 #[test]
 fn overlay_has_accept_decline_keys() {
-    let (mut rt, log) = overlay_runtime(None);
+    let (mut rt, log) = overlay_runtime(Agent::default(), None);
     let els = rt.elements();
     assert_eq!(text_of(&els, "headline"), "Claude ruft an");
     assert_eq!(
@@ -105,11 +109,48 @@ fn overlay_has_accept_decline_keys() {
 
 #[test]
 fn overlay_elsewhere_shows_note_without_buttons() {
-    let (rt, _log) = overlay_runtime(Some("Auf anderem Gerät angenommen"));
+    let (rt, _log) = overlay_runtime(Agent::default(), Some("Auf anderem Gerät angenommen"));
     let els = rt.elements();
     assert_eq!(text_of(&els, "note"), "Auf anderem Gerät angenommen");
     assert!(by_key(&els, "accept").is_none());
     assert!(by_key(&els, "decline").is_none());
+}
+
+#[test]
+fn overlay_shows_caller_name_and_logo() {
+    for (agent, headline, logo) in [
+        (Agent::default(), "Claude ruft an", Some("logo-claude")),
+        (
+            Agent::new("codex", "Codex"),
+            "Codex ruft an",
+            Some("logo-codex"),
+        ),
+        (
+            Agent::new("test", "Echo-Bot"),
+            "Echo-Bot ruft an",
+            Some("logo-test"),
+        ),
+        (
+            Agent::new("other", "Mein Agent"),
+            "Mein Agent ruft an",
+            None,
+        ),
+        // Ein neuerer Server kann Harnesses kennen, die diese Version nicht kennt.
+        (Agent::new("neu", "Neu"), "Neu ruft an", None),
+    ] {
+        let id = agent.id.clone();
+        let first = agent.name.chars().next().unwrap().to_string();
+        let (rt, _log) = overlay_runtime(agent, None);
+        let els = rt.elements();
+        assert_eq!(text_of(&els, "headline"), headline);
+        match logo {
+            Some(key) => {
+                assert!(by_key(&els, key).is_some(), "{id}: kein Logo");
+                assert!(by_key(&els, "letter").is_none());
+            }
+            None => assert_eq!(text_of(&els, "letter"), first),
+        }
+    }
 }
 
 fn main_runtime(setup: impl FnOnce(&mut Main)) -> (Runtime<Main>, Arc<Mutex<Vec<Command>>>) {
@@ -125,9 +166,9 @@ fn main_runtime(setup: impl FnOnce(&mut Main)) -> (Runtime<Main>, Arc<Mutex<Vec<
     (rt, log)
 }
 
-fn line(claude: bool, text: &str, interrupted: bool, partial: bool) -> Line {
+fn line(assistant: bool, text: &str, interrupted: bool, partial: bool) -> Line {
     Line {
-        claude,
+        assistant,
         text: text.into(),
         interrupted,
         partial,
@@ -139,6 +180,7 @@ fn call_window_shows_transcript_lines() {
     let (mut rt, log) = main_runtime(|m| {
         m.page = Page::Call;
         m.call = CallVm {
+            agent: Agent::default(),
             phase: CallPhase::Speaking,
             reason: "Build fertig".into(),
             started: None,
@@ -178,6 +220,56 @@ fn call_window_shows_transcript_lines() {
         log.lock().unwrap().as_slice(),
         [Command::ToggleMute, Command::Hangup]
     );
+}
+
+#[test]
+fn call_window_names_the_caller() {
+    use cc_core::protocol::Phase;
+    use cc_core::state::{CallView, ConnState, PresenceState, Snapshot, TranscriptEntry};
+    let now = std::time::Instant::now();
+    let snap = |call| Snapshot {
+        conn: ConnState::Connected,
+        call,
+        agent: Agent::new("codex", "Codex"),
+        presence: PresenceState {
+            active: true,
+            dnd: false,
+        },
+    };
+    let (mut rt, _log) = main_runtime(|m| {
+        m.apply_snapshot(
+            &snap(CallView::InCall {
+                phase: Phase::Thinking,
+                transcript: vec![TranscriptEntry {
+                    role: "assistant".into(),
+                    text: "Hallo".into(),
+                    interrupted: false,
+                    final_: true,
+                }],
+                started: now,
+                muted: false,
+            }),
+            now,
+        );
+    });
+    let els = rt.elements();
+    assert_eq!(text_of(&els, "call-state"), "Codex denkt nach");
+    assert_eq!(text_of(&els, "line-0/who"), "Codex");
+    assert!(by_key(&els, "logo-codex").is_some());
+    // Nach dem Ende bleibt der Anrufer an der Mitschrift stehen.
+    rt.update(|m, _| {
+        m.apply_snapshot(
+            &snap(CallView::Ended {
+                text: "Du hast aufgelegt".into(),
+            }),
+            now,
+        );
+        m.apply_snapshot(&snap(CallView::Idle), now);
+    });
+    rt.frame(1.0 / 60.0);
+    let els = rt.elements();
+    assert_eq!(text_of(&els, "line-0/who"), "Codex");
+    assert!(by_key(&els, "logo-codex").is_some());
 }
 
 #[test]
@@ -242,11 +334,19 @@ fn history_maps_end_reasons() {
         ("irgendwas", "Anruf beendet"),
     ];
     for (reason, want) in cases {
-        assert_eq!(end_reason_text("ended", Some(reason)), want, "{reason}");
+        assert_eq!(
+            end_reason_text("ended", Some(reason), "Claude"),
+            want,
+            "{reason}"
+        );
     }
-    assert_eq!(end_reason_text("ringing", None), "Klingelt");
-    assert_eq!(end_reason_text("active", None), "Läuft");
-    assert_eq!(end_reason_text("ended", None), "Anruf beendet");
+    assert_eq!(
+        end_reason_text("ended", Some("assistant_hung_up"), "Codex"),
+        "Codex hat aufgelegt"
+    );
+    assert_eq!(end_reason_text("ringing", None, "Claude"), "Klingelt");
+    assert_eq!(end_reason_text("active", None, "Claude"), "Läuft");
+    assert_eq!(end_reason_text("ended", None, "Claude"), "Anruf beendet");
 
     let tz = chrono::FixedOffset::east_opt(3600).unwrap();
     let row = HistoryRow::from_record(&record("ended", Some("answered_elsewhere")), &tz);
@@ -258,7 +358,13 @@ fn history_maps_end_reasons() {
     // Im Elementbaum: Zeile mit Zeit, Grund, Dauer, Ergebnis und „Angenommen auf“.
     let rows = vec![
         row,
-        HistoryRow::from_record(&record("ended", Some("timeout")), &tz),
+        HistoryRow::from_record(
+            &CallRecord {
+                agent: Agent::new("codex", "Codex"),
+                ..record("ended", Some("timeout"))
+            },
+            &tz,
+        ),
     ];
     let (mut rt, log) = main_runtime(move |m| {
         m.page = Page::History;
@@ -266,7 +372,7 @@ fn history_maps_end_reasons() {
         m.history.rows = rows;
     });
     let els = rt.elements();
-    assert_eq!(text_of(&els, "call-0/time"), "13.12. 14:05");
+    assert_eq!(text_of(&els, "call-0/time"), "Claude · 13.12. 14:05");
     assert_eq!(text_of(&els, "call-0/reason"), "Build fertig");
     assert_eq!(text_of(&els, "call-0/duration"), "1:23");
     assert_eq!(
@@ -274,6 +380,9 @@ fn history_maps_end_reasons() {
         "Auf anderem Gerät angenommen"
     );
     assert_eq!(text_of(&els, "call-0/device"), "Angenommen auf Laptop");
+    assert!(by_key(&els, "call-0/logo-claude").is_some());
+    assert_eq!(text_of(&els, "call-1/time"), "Codex · 13.12. 14:05");
+    assert!(by_key(&els, "call-1/logo-codex").is_some());
     assert_eq!(text_of(&els, "call-1/result"), "Nicht angenommen");
     // Ein Klick zeigt die Mitschrift.
     rt.click("call-0");
@@ -400,8 +509,14 @@ fn missed_call_posts_every_time_without_startup_gate() {
         seen.lock().unwrap().push(n.clone());
         answers.lock().unwrap().pop().unwrap()
     };
-    assert!(!super::post_missed(&post, "c1", "Build fertig"));
-    assert!(super::post_missed(&post, "c2", "Build fertig"));
+    let unknown = Agent::new("other", "Mein Agent");
+    assert!(!super::post_missed(
+        &post,
+        "c1",
+        &Agent::default(),
+        "Build fertig"
+    ));
+    assert!(super::post_missed(&post, "c2", &unknown, "Build fertig"));
     let seen = seen.into_inner().unwrap();
     assert_eq!(seen.len(), 2);
     assert_eq!(
@@ -410,6 +525,15 @@ fn missed_call_posts_every_time_without_startup_gate() {
             .body("Claude hat angerufen: Build fertig")
             .action("history", "Verlauf öffnen")
             .info("call_id", "c1")
+            .avatar(super::agent_mark::notification_image(&Agent::default()).unwrap())
+    );
+    // Ohne Logo bleibt die Benachrichtigung ohne Bild.
+    assert_eq!(
+        seen[1],
+        rune_notify::Notification::new("missed-c2", "Verpasster Anruf")
+            .body("Mein Agent hat angerufen: Build fertig")
+            .action("history", "Verlauf öffnen")
+            .info("call_id", "c2")
     );
 }
 

@@ -1,12 +1,13 @@
 //! Verlauf: die letzten Anrufe mit Zeit, Grund, Dauer, Ergebnis und Gerät; ein Klick zeigt
 //! die Mitschrift.
 
-use cc_core::protocol::{CallDetail, CallRecord};
+use cc_core::protocol::{Agent, CallDetail, CallRecord};
 use chrono::TimeZone;
 use rune::tok::{radius, space};
 use rune::{Cx, El, ScrollSpec, col, el, row, text};
 
 use super::Main;
+use super::agent_mark::mark;
 use super::call_window::{Line, duration_text, line_view};
 use super::theme::{Palette, Tone, button, font, palette};
 
@@ -14,6 +15,7 @@ use super::theme::{Palette, Tone, button, font, palette};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HistoryRow {
     pub id: String,
+    pub agent: Agent,
     pub time: String,
     pub reason: String,
     pub duration: String,
@@ -39,8 +41,9 @@ pub struct HistoryState {
     pub detail: Option<Detail>,
 }
 
-/// Ergebnis eines Anrufs als deutscher Text (wie `endReasonText` in der Android-App).
-pub fn end_reason_text(status: &str, end_reason: Option<&str>) -> String {
+/// Ergebnis eines Anrufs als deutscher Text (wie `endReasonText` in der Android-App); `name`
+/// ist der Anrufer.
+pub fn end_reason_text(status: &str, end_reason: Option<&str>, name: &str) -> String {
     let text = match end_reason.filter(|r| !r.is_empty()) {
         None => match status {
             "ringing" => "Klingelt",
@@ -48,11 +51,11 @@ pub fn end_reason_text(status: &str, end_reason: Option<&str>) -> String {
             _ => "Anruf beendet",
         },
         Some("user_hung_up") => "Du hast aufgelegt",
-        Some("assistant_hung_up" | "caller_hung_up") => "Claude hat aufgelegt",
+        Some("assistant_hung_up" | "caller_hung_up") => return format!("{name} hat aufgelegt"),
         Some("declined") => "Abgelehnt",
         Some("no_answer" | "missed" | "timeout") => "Nicht angenommen",
         Some("connection_lost") => "Verbindung verloren",
-        Some("orphaned") => "Claude war nicht mehr erreichbar",
+        Some("orphaned") => return format!("{name} war nicht mehr erreichbar"),
         Some("admin_hung_up") => "In der Weboberfläche beendet",
         Some("server_shutdown" | "server_restart") => "Server wurde beendet",
         Some("push_failed") => "Push fehlgeschlagen",
@@ -80,10 +83,11 @@ impl HistoryRow {
         };
         HistoryRow {
             id: r.id.clone(),
+            agent: r.agent.clone(),
             time,
             reason: r.reason.clone(),
             duration,
-            result: end_reason_text(&r.status, r.end_reason.as_deref()),
+            result: end_reason_text(&r.status, r.end_reason.as_deref(), &r.agent.name),
             answered_on: r
                 .answered_by_name
                 .clone()
@@ -98,7 +102,7 @@ pub fn detail_lines(d: &CallDetail) -> Vec<Line> {
     d.transcript
         .iter()
         .map(|t| Line {
-            claude: t.role == "assistant",
+            assistant: t.role == "assistant",
             text: t.text.clone(),
             interrupted: t.interrupted,
             partial: false,
@@ -162,7 +166,7 @@ pub fn view(s: &Main, cx: &mut Cx<Main>) -> El {
                             .color(p.text),
                     )
                     .child(
-                        text("Hier stehen Claudes Anrufe, sobald es welche gibt.")
+                        text("Hier stehen die Anrufe, sobald es welche gibt.")
                             .key("history-empty-help")
                             .font(font::BODY)
                             .color(p.text2),
@@ -216,49 +220,58 @@ fn row_view(i: usize, r: &HistoryRow, p: &Palette) -> El {
                     .truncate(),
             );
     }
-    col()
+    row()
         .key(format!("call-{i}"))
         .role("button")
-        .label(r.reason.clone())
+        .label(format!("{}: {}", r.agent.name, r.reason))
         .focusable(true)
         .w_full()
         .padding(space::S3)
-        .gap(4.0)
+        .gap(space::S3)
+        .center_y()
         .radius(radius::LG)
         .fill(p.card)
         .border(1.0, p.card_border)
         .hover(p.hover)
         .press(p.press)
         .on_press(move |s: &mut Main| s.open_detail(row_data.clone()))
+        .child(mark(&r.agent, 36.0))
         .child(
-            row()
-                .key("top")
-                .w_full()
-                .center_y()
-                .justify_between()
-                .gap(space::S2)
+            col()
+                .key("body")
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(4.0)
                 .child(
-                    text(r.time.clone())
-                        .key("time")
-                        .font(font::SMALL)
-                        .color(p.text2),
+                    row()
+                        .key("top")
+                        .w_full()
+                        .center_y()
+                        .justify_between()
+                        .gap(space::S2)
+                        .child(
+                            text(format!("{} · {}", r.agent.name, r.time))
+                                .key("time")
+                                .font(font::SMALL)
+                                .color(p.text2),
+                        )
+                        .child(
+                            text(r.duration.clone())
+                                .key("duration")
+                                .font(font::SMALL.features("'tnum' 1"))
+                                .color(p.text2),
+                        ),
                 )
                 .child(
-                    text(r.duration.clone())
-                        .key("duration")
-                        .font(font::SMALL.features("'tnum' 1"))
-                        .color(p.text2),
-                ),
+                    text(r.reason.clone())
+                        .key("reason")
+                        .font(font::BODY)
+                        .color(p.text)
+                        .w_full()
+                        .truncate(),
+                )
+                .child(meta),
         )
-        .child(
-            text(r.reason.clone())
-                .key("reason")
-                .font(font::BODY)
-                .color(p.text)
-                .w_full()
-                .truncate(),
-        )
-        .child(meta)
 }
 
 fn detail_view(d: &Detail, p: &Palette) -> El {
@@ -266,7 +279,7 @@ fn detail_view(d: &Detail, p: &Palette) -> El {
     let mut head = col()
         .key("detail-head")
         .w_full()
-        .gap(4.0)
+        .gap(space::S2)
         .child(
             row()
                 .key("detail-bar")
@@ -288,14 +301,23 @@ fn detail_view(d: &Detail, p: &Palette) -> El {
                 ),
         )
         .child(
-            text(r.reason.clone())
-                .key("detail-reason")
-                .font(font::TITLE)
-                .color(p.text)
+            row()
+                .key("detail-title")
                 .w_full()
-                .wrap(),
+                .center_y()
+                .gap(space::S3)
+                .child(mark(&r.agent, 36.0))
+                .child(
+                    text(r.reason.clone())
+                        .key("detail-reason")
+                        .font(font::TITLE)
+                        .color(p.text)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                ),
         );
-    let mut meta = r.result.clone();
+    let mut meta = format!("{} · {}", r.agent.name, r.result);
     if let Some(dev) = &r.answered_on {
         meta = format!("{meta} · Angenommen auf {dev}");
     }
@@ -335,7 +357,7 @@ fn detail_view(d: &Detail, p: &Palette) -> El {
         }
         (Some(lines), None) => {
             for (i, l) in lines.iter().enumerate() {
-                list = list.child(line_view(&format!("line-{i}"), l, p));
+                list = list.child(line_view(&format!("line-{i}"), l, &r.agent.name, p));
             }
         }
     }

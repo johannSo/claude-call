@@ -8,6 +8,7 @@ import android.telecom.DisconnectCause
 import android.util.Log
 import io.github.johannso.claudecall.audio.CallAudioSession
 import io.github.johannso.claudecall.audio.SessionEvent
+import io.github.johannso.claudecall.net.Agent
 import io.github.johannso.claudecall.net.ApiClient
 import io.github.johannso.claudecall.net.ApiException
 import io.github.johannso.claudecall.net.PushPayload
@@ -59,7 +60,7 @@ class CallController(
                     Log.i(TAG, "ignoring expired call ${p.callId}")
                     return@launch
                 }
-                ring(p.callId, p.reason, exp)
+                ring(p.callId, p.reason, p.agent, exp)
             }
             is PushPayload.CancelCall -> {
                 val st = _state.value
@@ -79,16 +80,16 @@ class CallController(
         val st = _state.value
         if (st.callId == snap.id || snap.id in handled) return@launch
         when (snap.status) {
-            "ringing" -> ring(snap.id, snap.reason, System.currentTimeMillis() + 30_000)
+            "ringing" -> ring(snap.id, snap.reason, snap.agent, System.currentTimeMillis() + 30_000)
             "active" -> if (!st.live) {
                 // We crashed or were killed during the call: pick it up again.
-                _state.value = CallUi(CallStatus.CONNECTING, snap.id, snap.reason, startedAt = System.currentTimeMillis())
+                _state.value = CallUi(CallStatus.CONNECTING, snap.id, snap.reason, snap.agent, startedAt = System.currentTimeMillis())
                 startSession(snap.id)
             }
         }
     }
 
-    private fun ring(callId: String, reason: String, expiresAt: Long) {
+    private fun ring(callId: String, reason: String, agent: Agent, expiresAt: Long) {
         val st = _state.value
         if (callId in handled || st.callId == callId && st.live) return
         if (st.live) {
@@ -97,11 +98,11 @@ class CallController(
         }
         Log.i(TAG, "ringing $callId")
         resetJob?.cancel()
-        _state.value = CallUi(CallStatus.RINGING, callId, reason, expiresAt = expiresAt)
+        _state.value = CallUi(CallStatus.RINGING, callId, reason, agent, expiresAt = expiresAt)
         if (!CallService.sync(context)) {
-            notifications.showIncoming(notifications.incoming(callId, reason, expiresAt, ringtone()))
+            notifications.showIncoming(notifications.incoming(callId, reason, agent, expiresAt, ringtone()))
         }
-        telecomCall = telecom.addIncoming(scope, callId, reason, telecomCallbacks(callId))
+        telecomCall = telecom.addIncoming(scope, callId, agent, telecomCallbacks(callId))
         expiryJob?.cancel()
         expiryJob = scope.launch {
             delay(expiresAt - System.currentTimeMillis() + 3_000)
@@ -111,22 +112,22 @@ class CallController(
 
     /**
      * Answers. Called from the call screen (also after a notification tap that restarted the app, hence
-     * the explicit id and reason).
+     * the explicit id, reason and agent).
      */
-    fun answer(callId: String, reason: String) = scope.launch {
+    fun answer(callId: String, reason: String, agent: Agent) = scope.launch {
         val st = _state.value
         if (st.callId == callId && st.inCall) return@launch
         if (st.callId != callId && st.live) return@launch
         if (callId in handled) return@launch
-        answerNow(callId, reason.ifBlank { st.reason }, fromTelecom = false)
+        answerNow(callId, reason.ifBlank { st.reason }, agent, fromTelecom = false)
     }
 
-    private fun answerNow(callId: String, reason: String, fromTelecom: Boolean) {
+    private fun answerNow(callId: String, reason: String, agent: Agent, fromTelecom: Boolean) {
         Log.i(TAG, "answering $callId")
         expiryJob?.cancel()
         val prev = _state.value.takeIf { it.callId == callId }
         _state.value = CallUi(
-            CallStatus.CONNECTING, callId, reason, startedAt = System.currentTimeMillis(),
+            CallStatus.CONNECTING, callId, reason, agent, startedAt = System.currentTimeMillis(),
             // Telecom reports the endpoints while it is still ringing; keep them.
             routes = prev?.routes.orEmpty(), route = prev?.route,
         )
@@ -233,7 +234,7 @@ class CallController(
                 finish(e.reason)
             }
             is SessionEvent.Message -> when (val m = e.msg) {
-                is ServerMessage.Hello -> if (m.reason.isNotBlank()) _state.update { it.copy(reason = m.reason) }
+                is ServerMessage.Hello -> _state.update { it.copy(reason = m.reason.ifBlank { it.reason }, agent = m.agent ?: it.agent) }
                 is ServerMessage.State -> _state.update { it.copy(phase = m.phase) }
                 is ServerMessage.UttStart -> _state.update { it.copy(speaking = m.text) }
                 ServerMessage.UttEnd -> _state.update { it.copy(speaking = null) }
@@ -250,7 +251,7 @@ class CallController(
         override fun onAnswered() {
             scope.launch {
                 val st = _state.value
-                if (st.callId == callId && st.status == CallStatus.RINGING) answerNow(callId, st.reason, fromTelecom = true)
+                if (st.callId == callId && st.status == CallStatus.RINGING) answerNow(callId, st.reason, st.agent, fromTelecom = true)
             }
         }
 
@@ -311,7 +312,7 @@ class CallController(
         CallService.sync(context)
         notifications.cancelIncoming()
         notifications.cancelOngoing()
-        if (missed) notifications.showMissed(st.reason.ifBlank { "Claude wollte dich sprechen" })
+        if (missed) notifications.showMissed(st.reason, st.agent)
         resetJob?.cancel()
         resetJob = scope.launch {
             delay(4_000)

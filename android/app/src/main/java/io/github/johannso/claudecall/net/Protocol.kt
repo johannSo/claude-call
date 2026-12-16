@@ -17,12 +17,28 @@ val ProtocolJson = Json {
     encodeDefaults = true
 }
 
-/** What Claude is doing right now, as reported by the server. */
+/**
+ * The harness that calls: Claude, Codex, … [id] selects the logo, [name] is shown. Servers that do
+ * not send it yet are only used with Claude.
+ */
+data class Agent(val id: String, val name: String) {
+    val initial: String get() = name.trim().ifEmpty { "?" }.let { it.substring(0, it.offsetByCodePoints(0, 1)) }.uppercase()
+
+    companion object {
+        /** ID of the echo bot that makes the test calls. */
+        const val TEST = "test"
+        val Claude = Agent("claude", "Claude")
+
+        fun of(id: String?, name: String?): Agent? = if (name.isNullOrBlank()) null else Agent(id.orEmpty(), name)
+    }
+}
+
+/** What the agent is doing right now, as reported by the server. */
 enum class Phase { SPEAKING, LISTENING, THINKING }
 
 /** Text messages the server sends on the audio WebSocket. */
 sealed interface ServerMessage {
-    data class Hello(val callId: String, val reason: String, val codec: String, val rate: Int) : ServerMessage
+    data class Hello(val callId: String, val reason: String, val codec: String, val rate: Int, val agent: Agent? = null) : ServerMessage
     data class State(val phase: Phase) : ServerMessage
     data class UttStart(val text: String) : ServerMessage
     data object UttEnd : ServerMessage
@@ -43,6 +59,7 @@ sealed interface ServerMessage {
                     reason = obj.str("reason").orEmpty(),
                     codec = obj.str("codec") ?: "opus",
                     rate = obj["rate"]?.jsonPrimitive?.intOrNull ?: 48000,
+                    agent = obj.agent(),
                 )
                 "state" -> when (obj.str("s")) {
                     "speaking" -> State(Phase.SPEAKING)
@@ -84,6 +101,7 @@ sealed interface PushPayload {
         val reason: String,
         val expiresAt: Instant?,
         override val serverUrl: String?,
+        val agent: Agent = Agent.Claude,
     ) : PushPayload
 
     data class CancelCall(val callId: String, val reason: String, override val serverUrl: String?) : PushPayload
@@ -98,7 +116,10 @@ sealed interface PushPayload {
             return when (obj.str("type")) {
                 "incoming_call" -> {
                     val id = obj.str("call_id")?.takeIf { it.isNotBlank() } ?: return null
-                    IncomingCall(id, obj.str("reason").orEmpty(), obj.str("expires_at")?.let(::parseInstant), server)
+                    IncomingCall(
+                        id, obj.str("reason").orEmpty(), obj.str("expires_at")?.let(::parseInstant), server,
+                        obj.agent() ?: Agent.Claude,
+                    )
                 }
                 "cancel_call" -> {
                     val id = obj.str("call_id")?.takeIf { it.isNotBlank() } ?: return null
@@ -118,6 +139,7 @@ sealed interface PushPayload {
 }
 
 private fun JsonObject.str(key: String): String? = this[key]?.jsonPrimitive?.contentOrNull
+private fun JsonObject.agent(): Agent? = Agent.of(str("agent"), str("agent_name"))
 private fun JsonObject.bool(key: String): Boolean? = this[key]?.jsonPrimitive?.booleanOrNull
 
 // --- REST DTOs ---
@@ -162,7 +184,11 @@ data class CallSnapshot(
     @SerialName("end_reason") val endReason: String? = null,
     val connected: Boolean = false,
     @SerialName("created_at") val createdAt: String? = null,
-)
+    @SerialName("agent") val agentId: String? = null,
+    @SerialName("agent_name") val agentName: String? = null,
+) {
+    val agent: Agent get() = Agent.of(agentId, agentName) ?: Agent.Claude
+}
 
 @Serializable
 data class ActiveCallResponse(val call: CallSnapshot? = null)
@@ -178,7 +204,12 @@ data class CallRecord(
     @SerialName("created_at") val createdAt: String,
     @SerialName("answered_at") val answeredAt: String? = null,
     @SerialName("ended_at") val endedAt: String? = null,
-)
+    @SerialName("agent") val agentId: String? = null,
+    @SerialName("agent_name") val agentName: String? = null,
+) {
+    val agent: Agent
+        get() = Agent.of(agentId, agentName) ?: if (source == "test") Agent(Agent.TEST, "Echo-Bot") else Agent.Claude
+}
 
 @Serializable
 data class CallList(val calls: List<CallRecord> = emptyList(), val total: Int = 0)

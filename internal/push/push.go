@@ -22,6 +22,8 @@ type Message struct {
 	Type      string    `json:"type"` // incoming_call | cancel_call | test
 	CallID    string    `json:"call_id,omitempty"`
 	Reason    string    `json:"reason,omitempty"`
+	Agent     string    `json:"agent,omitempty"`      // who calls (incoming_call), see package agent
+	AgentName string    `json:"agent_name,omitempty"` // its name as shown to the user
 	ExpiresAt time.Time `json:"expires_at,omitempty"`
 	ServerURL string    `json:"server_url"`
 }

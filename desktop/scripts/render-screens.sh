@@ -27,10 +27,10 @@ snap() { # name, theme, rune-args…
   echo "$out/$name.png"
 }
 
-for scene in ringing elsewhere; do
+for scene in ringing ringing-codex elsewhere; do
   snap "overlay-$scene" dark --window claude-call-incoming --scene "$scene"
 done
-for scene in idle connecting speaking listening thinking muted ended; do
+for scene in idle connecting speaking codex listening thinking muted ended; do
   snap "call-$scene" dark --scene "call-$scene"
 done
 for scene in empty list detail; do

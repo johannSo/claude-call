@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { api } from "@/lib/api";
 import { duration, phaseText } from "@/lib/format";
 import type { LiveCall, TranscriptLine } from "@/lib/types";
+import AgentLogo from "./AgentLogo";
 import Transcript from "./Transcript";
 
 /** The hero: the state of the phone line, with the live transcript while a call runs. */
@@ -30,18 +31,24 @@ export default function Line({
       ? call.ringing_on.length > 0
         ? `Klingelt bei ${call.ringing_on.join(", ")}`
         : "Klingelt"
-      : phaseText[call.phase] ?? "Verbunden";
+      : phaseText(call);
 
   return (
     <section className="line" data-state={state} aria-live="polite">
       <div className="line-top">
-        <div className="line-lamp" aria-hidden="true" />
+        {call ? (
+          <div className="line-lamp caller">
+            <AgentLogo agent={call.agent} name={call.agent_name} size={56} round />
+          </div>
+        ) : (
+          <div className="line-lamp" aria-hidden="true" />
+        )}
         <div>
           <div className="line-state">{headline}</div>
           {call ? (
             <p className="line-meta">
               <b>{call.reason}</b>
-              <span>von {call.source === "test" ? "Echo-Bot (Test)" : call.client_name || "Claude"}</span>
+              <span>von {call.source === "test" ? "Echo-Bot (Test)" : call.agent_name}</span>
               {call.status === "active" && call.answered_by_name && <span>auf {call.answered_by_name}</span>}
               {call.answered_at && <span className="num">{duration(call.answered_at, null)}</span>}
               {call.status === "active" && !call.connected && <span>Audio getrennt, wartet auf Neuverbindung</span>}
@@ -64,7 +71,7 @@ export default function Line({
       <div className="wire" />
       {call ? (
         lines.length ? (
-          <Transcript lines={lines} autoscroll />
+          <Transcript lines={lines} agent={call.agent_name} autoscroll />
         ) : (
           <p className="idle-copy">{call.status === "ringing" ? "Wartet darauf, dass du abnimmst." : "Noch nichts gesagt."}</p>
         )

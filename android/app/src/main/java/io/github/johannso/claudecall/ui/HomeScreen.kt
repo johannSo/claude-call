@@ -112,7 +112,7 @@ fun HomeScreen(settings: AppSettings, onCalls: () -> Unit, onSettings: () -> Uni
                         Icon(Icons.Outlined.Call, contentDescription = null)
                         Spacer(Modifier.width(12.dp))
                         Text(
-                            if (call.status == CallStatus.RINGING) "Claude ruft an – öffnen" else "Laufender Anruf – zurück zum Gespräch",
+                            if (call.status == CallStatus.RINGING) "${call.agent.name} ruft an – öffnen" else "Laufender Anruf – zurück zum Gespräch",
                             style = MaterialTheme.typography.titleSmall,
                         )
                     }

@@ -7,6 +7,7 @@ import android.util.Log
 import androidx.core.telecom.CallAttributesCompat
 import androidx.core.telecom.CallEndpointCompat
 import androidx.core.telecom.CallsManager
+import io.github.johannso.claudecall.net.Agent
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
@@ -58,7 +59,7 @@ class TelecomBridge(context: Context) {
         fun cancel() = job.cancel()
     }
 
-    fun addIncoming(scope: CoroutineScope, callId: String, reason: String, cb: Callbacks): Call? {
+    fun addIncoming(scope: CoroutineScope, callId: String, agent: Agent, cb: Callbacks): Call? {
         if (!registered) register()
         if (!registered) return null
         val actions = Channel<Action>(Channel.UNLIMITED)
@@ -70,7 +71,7 @@ class TelecomBridge(context: Context) {
             try {
                 manager.addCall(
                     CallAttributesCompat(
-                        displayName = "Claude",
+                        displayName = agent.name,
                         address = Uri.fromParts("claudecall", callId, null),
                         direction = CallAttributesCompat.DIRECTION_INCOMING,
                         callType = CallAttributesCompat.CALL_TYPE_AUDIO_CALL,

@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"time"
+
+	"github.com/johannSo/claude-call/internal/agent"
 )
 
 type CallRecord struct {
@@ -16,6 +18,8 @@ type CallRecord struct {
 	AnsweredByName string     `json:"answered_by_name,omitempty"`
 	Source         string     `json:"source"` // mcp | test
 	ClientName     string     `json:"client_name,omitempty"`
+	Agent          string     `json:"agent"`      // ID of the harness that called, see package agent
+	AgentName      string     `json:"agent_name"` // its name as shown to the user (not stored)
 	Reason         string     `json:"reason"`
 	Status         string     `json:"status"` // ringing | active | ended
 	EndReason      string     `json:"end_reason,omitempty"`
@@ -33,8 +37,9 @@ type TranscriptLine struct {
 }
 
 func (s *Store) InsertCall(ctx context.Context, c *CallRecord) error {
-	_, err := s.DB.ExecContext(ctx, `INSERT INTO calls (id, device_id, source, reason, status, client_name, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?)`, c.ID, c.DeviceID, c.Source, c.Reason, c.Status, c.ClientName, c.CreatedAt.Unix())
+	_, err := s.DB.ExecContext(ctx, `INSERT INTO calls (id, device_id, source, reason, status, client_name, agent, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, NULLIF(?, ''), ?)`, c.ID, c.DeviceID, c.Source, c.Reason, c.Status, c.ClientName,
+		c.Agent, c.CreatedAt.Unix())
 	return err
 }
 
@@ -57,19 +62,21 @@ func (s *Store) EndDanglingCalls(ctx context.Context) error {
 
 const callCols = `c.id, c.device_id, COALESCE(d.name, ''), c.source, COALESCE(c.client_name,''), c.reason, c.status,
 	COALESCE(c.end_reason,''), c.created_at, c.answered_at, c.ended_at,
-	COALESCE(c.answered_by,''), COALESCE(a.name, '')`
+	COALESCE(c.answered_by,''), COALESCE(a.name, ''), COALESCE(c.agent,'')`
 
 func scanCall(sc interface{ Scan(...any) error }) (*CallRecord, error) {
 	var c CallRecord
 	var created int64
 	var ans, end sql.NullInt64
 	if err := sc.Scan(&c.ID, &c.DeviceID, &c.DeviceName, &c.Source, &c.ClientName, &c.Reason, &c.Status,
-		&c.EndReason, &created, &ans, &end, &c.AnsweredBy, &c.AnsweredByName); err != nil {
+		&c.EndReason, &created, &ans, &end, &c.AnsweredBy, &c.AnsweredByName, &c.Agent); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
 		return nil, err
 	}
+	a := agent.ForCall(c.Agent, c.Source, c.ClientName)
+	c.Agent, c.AgentName = a.ID, a.Name
 	c.CreatedAt = time.Unix(created, 0).UTC()
 	c.AnsweredAt = ts(ans)
 	c.EndedAt = ts(end)

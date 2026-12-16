@@ -64,11 +64,7 @@ private fun CallRecord.durationText(): String? {
     return if (s < 60) "$s s" else "${s / 60} min ${s % 60} s"
 }
 
-private fun CallRecord.who(): String = when {
-    source == "test" -> "Testanruf"
-    !clientName.isNullOrBlank() -> clientName
-    else -> "Claude"
-}
+private fun CallRecord.who(): String = if (source == "test") "Testanruf" else agent.name
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -110,11 +106,12 @@ fun CallListScreen(onBack: () -> Unit, onOpen: (String) -> Unit) {
                             headlineContent = { Text(c.reason.ifBlank { "Anruf" }, maxLines = 2, overflow = TextOverflow.Ellipsis) },
                             supportingContent = {
                                 Text(
-                                    listOfNotNull(c.who(), c.whenText(), c.durationText() ?: endReasonText(c.endReason).takeIf { c.status == "ended" })
+                                    listOfNotNull(c.who(), c.whenText(), c.durationText() ?: endReasonText(c.endReason, c.agent).takeIf { c.status == "ended" })
                                         .joinToString(" · "),
                                 )
                             },
-                            leadingContent = {
+                            leadingContent = { AgentMark(c.agent, 40.dp) },
+                            trailingContent = {
                                 Icon(
                                     when {
                                         missed -> Icons.AutoMirrored.Outlined.CallMissed
@@ -127,7 +124,7 @@ fun CallListScreen(onBack: () -> Unit, onOpen: (String) -> Unit) {
                             },
                             modifier = Modifier.clickable { onOpen(c.id) },
                         )
-                        HorizontalDivider(Modifier.padding(start = 56.dp), color = MaterialTheme.colorScheme.outlineVariant)
+                        HorizontalDivider(Modifier.padding(start = 72.dp), color = MaterialTheme.colorScheme.outlineVariant)
                     }
                 }
             }
@@ -147,7 +144,13 @@ fun CallDetailScreen(id: String, onBack: () -> Unit) {
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(detail?.call?.who() ?: "Anruf") },
+                title = {
+                    val call = detail?.call
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        if (call != null) AgentMark(call.agent, 32.dp)
+                        Text(call?.who() ?: "Anruf", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                },
                 navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Zurück") } },
             )
         },
@@ -165,7 +168,7 @@ fun CallDetailScreen(id: String, onBack: () -> Unit) {
                     Column(Modifier.padding(bottom = 8.dp)) {
                         Text(d.call.reason, style = MaterialTheme.typography.titleMedium)
                         Text(
-                            listOfNotNull(d.call.whenText(), d.call.durationText(), endReasonText(d.call.endReason)).joinToString(" · "),
+                            listOfNotNull(d.call.whenText(), d.call.durationText(), endReasonText(d.call.endReason, d.call.agent)).joinToString(" · "),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -175,7 +178,7 @@ fun CallDetailScreen(id: String, onBack: () -> Unit) {
                 if (lines.isEmpty()) item { Text("Kein Transkript gespeichert.", color = MaterialTheme.colorScheme.onSurfaceVariant) }
                 items(lines.size) { i ->
                     val l = lines[i]
-                    TranscriptBubble(l.role, l.text, l.interrupted)
+                    TranscriptBubble(l.role, d.call.agent.name, l.text, l.interrupted)
                 }
             }
         }
@@ -183,7 +186,7 @@ fun CallDetailScreen(id: String, onBack: () -> Unit) {
 }
 
 @Composable
-private fun TranscriptBubble(role: String, text: String, interrupted: Boolean) {
+private fun TranscriptBubble(role: String, agent: String, text: String, interrupted: Boolean) {
     val user = role == "user"
     Row(Modifier.fillMaxWidth(), horizontalArrangement = if (user) Arrangement.End else Arrangement.Start) {
         Surface(
@@ -192,7 +195,7 @@ private fun TranscriptBubble(role: String, text: String, interrupted: Boolean) {
             modifier = Modifier.widthIn(max = 320.dp),
         ) {
             Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-                Text(if (user) "Du" else "Claude", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(if (user) "Du" else agent, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text(text, style = MaterialTheme.typography.bodyMedium)
                 if (interrupted) Text("unterbrochen", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }

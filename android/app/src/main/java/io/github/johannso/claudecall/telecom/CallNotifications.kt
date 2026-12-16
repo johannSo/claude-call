@@ -12,15 +12,22 @@ import android.net.Uri
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.Person
+import androidx.core.graphics.drawable.IconCompat
 import io.github.johannso.claudecall.R
+import io.github.johannso.claudecall.net.Agent
 import io.github.johannso.claudecall.ui.CallActivity
 import io.github.johannso.claudecall.ui.MainActivity
+import io.github.johannso.claudecall.ui.agentBitmap
 
 /** Notification channels and the call notifications (CallStyle, full screen). */
 class CallNotifications(private val context: Context) {
     private val nm = context.getSystemService(NotificationManager::class.java)
 
-    private val claude = Person.Builder().setName("Claude").setImportant(true).build()
+    private fun mark(agent: Agent) =
+        agentBitmap(context, agent, context.resources.getDimensionPixelSize(android.R.dimen.notification_large_icon_width))
+
+    private fun person(agent: Agent) = Person.Builder().setName(agent.name).setImportant(true)
+        .setIcon(IconCompat.createWithBitmap(mark(agent))).build()
 
     /** Creates the channels. The ringing channel carries the ringtone, so it is recreated when that changes. */
     fun ensureChannels(ringtone: String) {
@@ -68,20 +75,20 @@ class CallNotifications(private val context: Context) {
     private fun incomingChannelId(ringtone: String) =
         CH_INCOMING_PREFIX + Integer.toHexString(ringtone.hashCode())
 
-    fun incoming(callId: String, reason: String, expiresAt: Long, ringtone: String): Notification {
+    fun incoming(callId: String, reason: String, agent: Agent, expiresAt: Long, ringtone: String): Notification {
         val fullScreen = PendingIntent.getActivity(
-            context, 1, CallActivity.intent(context, callId, reason, expiresAt, answer = false),
+            context, 1, CallActivity.intent(context, callId, reason, agent, expiresAt, answer = false),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val answer = PendingIntent.getActivity(
-            context, 2, CallActivity.intent(context, callId, reason, expiresAt, answer = true),
+            context, 2, CallActivity.intent(context, callId, reason, agent, expiresAt, answer = true),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val decline = CallActionReceiver.pending(context, CallActionReceiver.ACTION_DECLINE, callId)
         val b = NotificationCompat.Builder(context, incomingChannelId(ringtone))
             .setSmallIcon(R.drawable.ic_stat_call)
-            .setContentTitle("Claude ruft an")
-            .setContentText(reason.ifBlank { "Claude möchte mit dir sprechen" })
+            .setContentTitle("${agent.name} ruft an")
+            .setContentText(reason.ifBlank { defaultReason(agent) })
             .setCategory(NotificationCompat.CATEGORY_CALL)
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
@@ -89,27 +96,27 @@ class CallNotifications(private val context: Context) {
             .setAutoCancel(false)
             .setContentIntent(fullScreen)
             .setFullScreenIntent(fullScreen, true)
-            .setStyle(NotificationCompat.CallStyle.forIncomingCall(claude, decline, answer))
+            .setStyle(NotificationCompat.CallStyle.forIncomingCall(person(agent), decline, answer))
         val left = expiresAt - System.currentTimeMillis()
         if (expiresAt > 0 && left > 0) b.setTimeoutAfter(left + 2_000)
         return b.build().apply { flags = flags or Notification.FLAG_INSISTENT }
     }
 
-    fun ongoing(callId: String, reason: String, startedAt: Long): Notification {
+    fun ongoing(callId: String, reason: String, agent: Agent, startedAt: Long): Notification {
         val open = PendingIntent.getActivity(
-            context, 3, CallActivity.intent(context, callId, reason, 0, answer = false),
+            context, 3, CallActivity.intent(context, callId, reason, agent, 0, answer = false),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val hangup = CallActionReceiver.pending(context, CallActionReceiver.ACTION_HANGUP, callId)
         val b = NotificationCompat.Builder(context, CH_ONGOING)
             .setSmallIcon(R.drawable.ic_stat_call)
-            .setContentTitle("Gespräch mit Claude")
+            .setContentTitle("Gespräch mit ${agent.name}")
             .setContentText(reason)
             .setCategory(NotificationCompat.CATEGORY_CALL)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(open)
-            .setStyle(NotificationCompat.CallStyle.forOngoingCall(claude, hangup))
+            .setStyle(NotificationCompat.CallStyle.forOngoingCall(person(agent), hangup))
         if (startedAt > 0) b.setWhen(startedAt).setUsesChronometer(true).setShowWhen(true)
         return b.build()
     }
@@ -125,7 +132,7 @@ class CallNotifications(private val context: Context) {
     fun cancelIncoming() = nm.cancel(ID_INCOMING)
     fun cancelOngoing() = nm.cancel(ID_ONGOING)
 
-    fun showMissed(reason: String) {
+    fun showMissed(reason: String, agent: Agent) {
         val open = PendingIntent.getActivity(
             context, 4, Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
             PendingIntent.FLAG_IMMUTABLE,
@@ -134,8 +141,9 @@ class CallNotifications(private val context: Context) {
             ID_MISSED,
             NotificationCompat.Builder(context, CH_MISSED)
                 .setSmallIcon(R.drawable.ic_stat_call)
-                .setContentTitle("Verpasster Anruf von Claude")
-                .setContentText(reason)
+                .setLargeIcon(mark(agent))
+                .setContentTitle("Verpasster Anruf von ${agent.name}")
+                .setContentText(reason.ifBlank { "${agent.name} wollte dich sprechen" })
                 .setCategory(NotificationCompat.CATEGORY_MISSED_CALL)
                 .setContentIntent(open)
                 .setAutoCancel(true)

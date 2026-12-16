@@ -68,14 +68,17 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.johannso.claudecall.net.Agent
 import io.github.johannso.claudecall.net.Phase
 import io.github.johannso.claudecall.telecom.AudioRoute
 import io.github.johannso.claudecall.telecom.CallStatus
 import io.github.johannso.claudecall.telecom.CallUi
 import io.github.johannso.claudecall.telecom.RouteType
 import io.github.johannso.claudecall.telecom.TranscriptEntry
+import io.github.johannso.claudecall.telecom.defaultReason
 import io.github.johannso.claudecall.telecom.endReasonText
 import io.github.johannso.claudecall.ui.theme.CallColors
 import io.github.johannso.claudecall.ui.theme.Mono
@@ -116,12 +119,16 @@ private fun Incoming(state: CallUi, micDenied: Boolean, onAnswer: () -> Unit, on
         Spacer(Modifier.height(72.dp))
         Text("Eingehender Anruf", color = CallColors.muted, style = MaterialTheme.typography.labelLarge)
         Spacer(Modifier.height(32.dp))
-        PulsingAvatar()
+        PulsingAvatar(state.agent)
         Spacer(Modifier.height(28.dp))
-        Text("Claude", color = CallColors.onBackground, fontSize = 40.sp, fontWeight = FontWeight.SemiBold)
+        Text(
+            state.agent.name,
+            color = CallColors.onBackground, fontSize = 40.sp, lineHeight = 46.sp, fontWeight = FontWeight.SemiBold,
+            textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis,
+        )
         Spacer(Modifier.height(16.dp))
         Text(
-            state.reason.ifBlank { "Claude möchte mit dir sprechen" },
+            state.reason.ifBlank { defaultReason(state.agent) },
             color = CallColors.onBackground.copy(alpha = 0.85f),
             style = MaterialTheme.typography.bodyLarge,
             textAlign = TextAlign.Center,
@@ -129,7 +136,7 @@ private fun Incoming(state: CallUi, micDenied: Boolean, onAnswer: () -> Unit, on
         if (micDenied) {
             Spacer(Modifier.height(16.dp))
             Text(
-                "Ohne Mikrofon kann Claude dich nicht hören. Erlaube es in den App-Einstellungen.",
+                "Ohne Mikrofon kann ${state.agent.name} dich nicht hören. Erlaube es in den App-Einstellungen.",
                 color = CallColors.accent, style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center,
             )
         }
@@ -142,7 +149,7 @@ private fun Incoming(state: CallUi, micDenied: Boolean, onAnswer: () -> Unit, on
 }
 
 @Composable
-private fun PulsingAvatar() {
+private fun PulsingAvatar(agent: Agent) {
     val t = rememberInfiniteTransition(label = "ring")
     val p by t.animateFloat(0f, 1f, infiniteRepeatable(tween(1600, easing = LinearEasing), RepeatMode.Restart), label = "p")
     Box(contentAlignment = Alignment.Center, modifier = Modifier.size(180.dp)) {
@@ -153,17 +160,7 @@ private fun PulsingAvatar() {
                     .background(CallColors.accent, CircleShape),
             )
         }
-        ClaudeMark(112.dp)
-    }
-}
-
-@Composable
-private fun ClaudeMark(size: androidx.compose.ui.unit.Dp) {
-    Box(
-        Modifier.size(size).clip(CircleShape).background(Color(0xFFC96442)),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text("C", color = Color.White, fontSize = (size.value * 0.45f).sp, fontWeight = FontWeight.SemiBold)
+        AgentMark(agent, 112.dp)
     }
 }
 
@@ -194,10 +191,13 @@ private fun ColumnScope.InCall(
     onDismissError: () -> Unit,
 ) {
     Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-        ClaudeMark(44.dp)
+        AgentMark(state.agent, 44.dp)
         Spacer(Modifier.width(14.dp))
         Column(Modifier.weight(1f)) {
-            Text("Claude", color = CallColors.onBackground, style = MaterialTheme.typography.titleLarge)
+            Text(
+                state.agent.name, color = CallColors.onBackground, style = MaterialTheme.typography.titleLarge,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
             PhaseLabel(state)
         }
         Elapsed(state.startedAt)
@@ -231,7 +231,7 @@ private fun PhaseLabel(state: CallUi) {
     val text = when {
         state.status == CallStatus.CONNECTING -> "Verbinde …"
         state.reconnecting -> "Verbindung wird wiederhergestellt …"
-        state.muted && state.phase == Phase.LISTENING -> "Stumm – Claude hört nichts"
+        state.muted && state.phase == Phase.LISTENING -> "Stumm – ${state.agent.name} hört nichts"
         state.phase == Phase.LISTENING -> "Hört zu"
         state.phase == Phase.THINKING -> "Denkt nach …"
         state.phase == Phase.SPEAKING -> "Spricht"
@@ -289,7 +289,7 @@ private fun Bubble(role: String, text: String, interrupted: Boolean, live: Boole
     Row(Modifier.fillMaxWidth(), horizontalArrangement = if (user) Arrangement.End else Arrangement.Start) {
         Column(
             Modifier.widthIn(max = 300.dp)
-                .background(if (user) CallColors.bubbleUser else CallColors.bubbleClaude, RoundedCornerShape(18.dp))
+                .background(if (user) CallColors.bubbleUser else CallColors.bubbleAgent, RoundedCornerShape(18.dp))
                 .padding(horizontal = 14.dp, vertical = 10.dp)
                 .alpha(if (live) 0.8f else 1f),
         ) {
@@ -398,11 +398,11 @@ private fun Toggle(label: String, icon: ImageVector, active: Boolean, enabled: B
 @Composable
 private fun Ended(state: CallUi, onClose: () -> Unit) {
     Column(Modifier.fillMaxSize().padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-        ClaudeMark(88.dp)
+        AgentMark(state.agent, 88.dp)
         Spacer(Modifier.height(24.dp))
         Text("Anruf beendet", color = CallColors.onBackground, style = MaterialTheme.typography.headlineSmall)
         Spacer(Modifier.height(8.dp))
-        Text(endReasonText(state.endReason), color = CallColors.muted, style = MaterialTheme.typography.bodyLarge)
+        Text(endReasonText(state.endReason, state.agent), color = CallColors.muted, style = MaterialTheme.typography.bodyLarge)
         Spacer(Modifier.height(32.dp))
         TextButton(onClick = onClose) { Text("Schließen", color = CallColors.accent) }
     }

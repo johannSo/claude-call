@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/johannSo/claude-call/internal/agent"
 	"github.com/johannSo/claude-call/internal/config"
 	"github.com/johannSo/claude-call/internal/events"
 	"github.com/johannSo/claude-call/internal/push"
@@ -81,6 +82,7 @@ type StartOptions struct {
 	Reason     string
 	Source     string // mcp | test
 	ClientName string
+	Agent      agent.Agent // who calls; zero = derived from Source and ClientName
 }
 
 // Start creates a call and makes the phone ring.
@@ -129,18 +131,22 @@ func (m *Manager) Start(ctx context.Context, o StartOptions) (*Call, error) {
 		m.mu.Unlock()
 		return nil, ErrBusy
 	}
+	if o.Agent == (agent.Agent{}) {
+		o.Agent = agent.ForCall("", o.Source, o.ClientName)
+	}
 	reason := strings.TrimSpace(o.Reason)
 	if reason == "" {
-		reason = "Claude möchte mit dir sprechen"
+		reason = o.Agent.Name + " möchte mit dir sprechen"
 	}
 	if len([]rune(reason)) > 200 {
 		reason = string([]rune(reason)[:200])
 	}
-	c := newCall(m, store.NewID(), targetID, targets, reason, o.Source, o.ClientName, cs)
+	c := newCall(m, store.NewID(), targetID, targets, reason, o.Source, o.ClientName, o.Agent, cs)
 	m.calls[c.ID] = c
 	m.mu.Unlock()
 
 	rec := &store.CallRecord{ID: c.ID, DeviceID: targetID, Source: o.Source, ClientName: o.ClientName,
+		Agent: o.Agent.ID, AgentName: o.Agent.Name,
 		Reason: reason, Status: string(StatusRinging), CreatedAt: c.CreatedAt}
 	if err := m.st.InsertCall(ctx, rec); err != nil {
 		m.forget(c)
@@ -176,7 +182,7 @@ func (m *Manager) ring(ctx context.Context, c *Call, targets []*store.Device) er
 				return
 			}
 			errs[i] = m.push.Send(ctx, d, push.Message{Type: "incoming_call", CallID: c.ID, Reason: c.Reason,
-				ExpiresAt: expires}, timeout, true)
+				Agent: c.Agent.ID, AgentName: c.Agent.Name, ExpiresAt: expires}, timeout, true)
 		}()
 	}
 	wg.Wait()
@@ -407,7 +413,7 @@ func (m *Manager) Shutdown() {
 	}
 }
 
-// StartTestCall rings a device with the built-in echo bot (no Claude involved).
+// StartTestCall rings a device with the built-in echo bot (no AI involved).
 func (m *Manager) StartTestCall(ctx context.Context, deviceID string) (*Call, error) {
 	c, err := m.Start(ctx, StartOptions{Device: deviceID, Reason: "Testanruf von Claude Call", Source: "test", ClientName: "Echo-Bot"})
 	if err != nil {

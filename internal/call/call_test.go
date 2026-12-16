@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/johannSo/claude-call/internal/agent"
 	"github.com/johannSo/claude-call/internal/audio"
 	"github.com/johannSo/claude-call/internal/config"
 	"github.com/johannSo/claude-call/internal/events"
@@ -519,6 +520,31 @@ func TestRingsAllPhonesAndActiveDesktops(t *testing.T) {
 	}
 	if on := c.Snapshot().RingingOn; len(on) != 3 {
 		t.Fatalf("ringing_on %v", on)
+	}
+}
+
+// Every way a device learns about a call names the harness that calls.
+func TestCallNamesItsAgent(t *testing.T) {
+	h := newHarness(t, nil)
+	desk := h.addDevice("desk", store.KindDesktop, false)
+	h.desk.set(desk.ID, DesktopState{Connected: true, PresenceKnown: true, Active: true})
+
+	// "CI-Runner" is the name of the access token; the client itself is Codex.
+	c := h.ring(StartOptions{Source: "mcp", ClientName: "CI-Runner", Agent: agent.Agent{ID: "codex", Name: "Codex"}})
+	push := h.pusher.sent(h.dev.ID, "incoming_call")
+	if len(push) != 1 || push[0].Agent != "codex" || push[0].AgentName != "Codex" || push[0].Reason != "Codex möchte mit dir sprechen" {
+		t.Fatalf("incoming_call: %+v", push)
+	}
+	ring := h.desk.sent(desk.ID, "call.ringing")
+	if len(ring) != 1 || ring[0]["agent"] != "codex" || ring[0]["agent_name"] != "Codex" {
+		t.Fatalf("call.ringing: %+v", ring)
+	}
+	if s := c.Snapshot(); s.Agent != "codex" || s.AgentName != "Codex" || s.ClientName != "CI-Runner" {
+		t.Fatalf("snapshot: %+v", s)
+	}
+	rec, err := h.m.st.GetCall(context.Background(), c.ID)
+	if err != nil || rec.Agent != "codex" || rec.AgentName != "Codex" {
+		t.Fatalf("record: %+v, %v", rec, err)
 	}
 }
 

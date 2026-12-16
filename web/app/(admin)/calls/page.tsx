@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useState } from "react";
+import AgentLogo from "@/components/AgentLogo";
 import { ErrorNote, Loading, PageHead } from "@/components/ui";
 import { useApi, useEvents } from "@/lib/api";
 import { answeredOn, dateTime, duration, endReasonText } from "@/lib/format";
@@ -32,16 +33,17 @@ export default function CallsPage() {
         <>
           <div className="rows">
             {data!.calls.map((c) => (
-              <Link key={c.id} href={`/calls/view/?id=${c.id}`} className="row">
+              <Link key={c.id} href={`/calls/view/?id=${c.id}`} className="row with-logo">
+                <AgentLogo agent={c.agent} name={c.agent_name} />
                 <div>
                   <div className="title">{c.reason}</div>
                   <div className="sub">
-                    {dateTime(c.created_at)}, {c.source === "test" ? "Testanruf" : c.client_name || "Claude"}, Angenommen auf {answeredOn(c)}
+                    {dateTime(c.created_at)}, {c.source === "test" ? "Testanruf" : c.agent_name}, Angenommen auf {answeredOn(c)}
                   </div>
                 </div>
                 <div style={{ textAlign: "right" }}>
                   <div>{c.status === "ended" ? (c.answered_at ? duration(c.answered_at, c.ended_at) : "–") : "läuft"}</div>
-                  <div className="hint">{c.status === "ended" ? endReasonText[c.end_reason ?? ""] ?? c.end_reason : ""}</div>
+                  <div className="hint">{c.status === "ended" ? endReasonText(c) : ""}</div>
                 </div>
               </Link>
             ))}

@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import AgentLogo from "@/components/AgentLogo";
 import { CodeBlock, CopyButton, ErrorNote, Loading, PageHead, useToast } from "@/components/ui";
 import { api, useApi } from "@/lib/api";
 import { ago } from "@/lib/format";
@@ -45,7 +46,8 @@ export default function ConnectPage() {
         {grants.data?.length ? (
           <div className="rows">
             {grants.data.map((g) => (
-              <div className="row" key={g.id}>
+              <div className="row with-logo" key={g.id}>
+                <AgentLogo agent={g.agent} name={g.agent_name} />
                 <div>
                   <div className="title">{g.client_name || g.client_id}</div>
                   <div className="sub">

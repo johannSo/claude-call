@@ -12,6 +12,12 @@ class ServerMessageTest {
     }
 
     @Test
+    fun helloNamesTheAgent() {
+        val m = ServerMessage.parse("""{"t":"hello","call_id":"abc","agent":"codex","agent_name":"Codex"}""") as ServerMessage.Hello
+        assertEquals(Agent("codex", "Codex"), m.agent)
+    }
+
+    @Test
     fun helloDefaults() {
         assertEquals(ServerMessage.Hello("", "", "opus", 48000), ServerMessage.parse("""{"t":"hello"}"""))
     }

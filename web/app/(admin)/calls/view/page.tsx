@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense } from "react";
+import AgentLogo from "@/components/AgentLogo";
 import Transcript from "@/components/Transcript";
 import { ErrorNote, Loading, PageHead, useToast } from "@/components/ui";
 import { api, useApi, useEvents } from "@/lib/api";
@@ -57,13 +58,20 @@ function CallView() {
       </PageHead>
       <dl className="form-grid" style={{ margin: "0 0 32px" }}>
         {[
-          ["Anrufer", c.source === "test" ? "Echo-Bot (Test)" : c.client_name || "Claude"],
+          [
+            "Anrufer",
+            <span key="agent" className="caller-name">
+              <AgentLogo agent={c.agent} name={c.agent_name} size={24} />
+              {c.source === "test" ? "Echo-Bot (Test)" : c.agent_name}
+            </span>,
+          ],
+          ...(c.source === "mcp" && c.client_name && c.client_name !== c.agent_name ? [["Client", c.client_name]] : []),
           ["Angenommen auf", answeredOn(c)],
           ["Beginn", dateTime(c.created_at)],
           ["Dauer", c.answered_at ? duration(c.answered_at, c.ended_at) : "nicht angenommen"],
-          ["Ende", c.status === "ended" ? endReasonText[c.end_reason ?? ""] ?? c.end_reason : "läuft noch"],
+          ["Ende", c.status === "ended" ? endReasonText(c) : "läuft noch"],
         ].map(([k, v]) => (
-          <div key={k}>
+          <div key={k as string}>
             <dt className="hint">{k}</dt>
             <dd style={{ margin: "2px 0 0", fontWeight: 600 }}>{v}</dd>
           </div>
@@ -75,7 +83,7 @@ function CallView() {
         </header>
         {data.transcript.length ? (
           <div style={{ borderTop: "1px solid var(--line)", paddingTop: 20 }}>
-            <Transcript lines={data.transcript} />
+            <Transcript lines={data.transcript} agent={c.agent_name} />
           </div>
         ) : (
           <div className="empty">

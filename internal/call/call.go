@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/johannSo/claude-call/internal/agent"
 	"github.com/johannSo/claude-call/internal/audio"
 	"github.com/johannSo/claude-call/internal/config"
 	"github.com/johannSo/claude-call/internal/speech"
@@ -55,6 +56,8 @@ type Snapshot struct {
 	Reason         string     `json:"reason"`
 	Source         string     `json:"source"`
 	ClientName     string     `json:"client_name,omitempty"`
+	Agent          string     `json:"agent"`      // ID of the harness that calls, see package agent
+	AgentName      string     `json:"agent_name"` // its name as shown to the user
 	Status         Status     `json:"status"`
 	Phase          Phase      `json:"phase"`
 	EndReason      string     `json:"end_reason,omitempty"`
@@ -77,6 +80,7 @@ type Call struct {
 	Reason     string
 	Source     string
 	ClientName string
+	Agent      agent.Agent
 	CreatedAt  time.Time
 
 	m   *Manager
@@ -105,13 +109,13 @@ type Call struct {
 	mediaUp  chan struct{} // signalled whenever media attaches
 }
 
-func newCall(m *Manager, id, targetID string, targets []*store.Device, reason, source, client string, cfg config.CallSettings) *Call {
+func newCall(m *Manager, id, targetID string, targets []*store.Device, reason, source, client string, ag agent.Agent, cfg config.CallSettings) *Call {
 	byID := make(map[string]*store.Device, len(targets))
 	for _, d := range targets {
 		byID[d.ID] = d
 	}
 	return &Call{
-		ID: id, TargetID: targetID, Reason: reason, Source: source, ClientName: client,
+		ID: id, TargetID: targetID, Reason: reason, Source: source, ClientName: client, Agent: ag,
 		CreatedAt: time.Now().UTC(), m: m, cfg: cfg,
 		status: StatusRinging, targets: byID, lastActivity: time.Now(),
 		answered: make(chan struct{}), ended: make(chan struct{}),
@@ -123,7 +127,7 @@ func (c *Call) Snapshot() Snapshot {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	s := Snapshot{ID: c.ID, Reason: c.Reason, Source: c.Source,
-		ClientName: c.ClientName, Status: c.status, Phase: c.phase, EndReason: c.endReason,
+		ClientName: c.ClientName, Agent: c.Agent.ID, AgentName: c.Agent.Name, Status: c.status, Phase: c.phase, EndReason: c.endReason,
 		Connected: c.media != nil, CreatedAt: c.CreatedAt, AnsweredAt: c.answeredAt, RingingOn: []string{}}
 	if c.status == StatusRinging {
 		for _, d := range c.targets {
@@ -180,6 +184,7 @@ func (c *Call) expiresAt() time.Time {
 // ringingEvent is the event that makes a desktop ring.
 func (c *Call) ringingEvent() map[string]any {
 	return map[string]any{"t": "call.ringing", "call_id": c.ID, "reason": c.Reason,
+		"agent": c.Agent.ID, "agent_name": c.Agent.Name,
 		"expires_at": c.expiresAt().Format(time.RFC3339)}
 }
 

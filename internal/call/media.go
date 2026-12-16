@@ -90,7 +90,8 @@ func (c *Call) Attach(tr Transport, codec, deviceID string) (*Media, error) {
 	default:
 	}
 	go m.sttWorker()
-	m.sendJSON(map[string]any{"t": "hello", "call_id": c.ID, "reason": c.Reason, "codec": codec, "rate": m.outRate()})
+	m.sendJSON(map[string]any{"t": "hello", "call_id": c.ID, "reason": c.Reason,
+		"agent": c.Agent.ID, "agent_name": c.Agent.Name, "codec": codec, "rate": m.outRate()})
 	if phase != PhaseNone {
 		m.sendJSON(map[string]any{"t": "state", "s": string(phase)})
 	}

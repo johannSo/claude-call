@@ -2,12 +2,13 @@
 
 use std::time::Instant;
 
-use cc_core::protocol::Phase;
+use cc_core::protocol::{Agent, Phase};
 use cc_core::state::{CallView, Snapshot};
 use rune::tok::{radius, space};
 use rune::{Cx, El, ScrollSpec, col, el, row, text};
 
 use super::Main;
+use super::agent_mark::mark;
 use super::theme::{Palette, Tone, button, card, font, palette};
 use crate::controller::Command;
 
@@ -26,7 +27,8 @@ pub enum CallPhase {
 /// Eine Zeile der Mitschrift.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Line {
-    pub claude: bool,
+    /// Der Anrufer spricht (sonst der Benutzer).
+    pub assistant: bool,
     pub text: String,
     pub interrupted: bool,
     /// Noch nicht fertig erkannt.
@@ -36,6 +38,7 @@ pub struct Line {
 /// Ansichtsmodell des Anruffensters.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CallVm {
+    pub agent: Agent,
     pub phase: CallPhase,
     pub reason: String,
     pub started: Option<Instant>,
@@ -47,6 +50,7 @@ pub struct CallVm {
 impl Default for CallVm {
     fn default() -> Self {
         CallVm {
+            agent: Agent::default(),
             phase: CallPhase::Idle,
             reason: String::new(),
             started: None,
@@ -60,6 +64,9 @@ impl Default for CallVm {
 impl CallVm {
     /// Übernimmt einen Schnappschuss. Nach dem Ende bleiben Mitschrift und Dauer stehen.
     pub fn apply(&mut self, s: &Snapshot, now: Instant) {
+        if s.call != CallView::Idle {
+            self.agent = s.agent.clone();
+        }
         match &s.call {
             CallView::Idle => {
                 if !matches!(self.phase, CallPhase::Ended(_)) {
@@ -68,6 +75,7 @@ impl CallVm {
             }
             CallView::Ringing { reason, .. } => {
                 *self = CallVm {
+                    agent: s.agent.clone(),
                     phase: CallPhase::Ringing,
                     reason: reason.clone(),
                     ..CallVm::default()
@@ -97,7 +105,7 @@ impl CallVm {
                 self.lines = transcript
                     .iter()
                     .map(|t| Line {
-                        claude: t.role == "assistant",
+                        assistant: t.role == "assistant",
                         text: t.text.clone(),
                         interrupted: t.interrupted,
                         partial: !t.final_,
@@ -135,15 +143,15 @@ impl CallVm {
     }
 }
 
-/// Zustand als Text.
-pub fn phase_text(p: &CallPhase) -> String {
+/// Zustand als Text; `name` ist der Anrufer.
+pub fn phase_text(p: &CallPhase, name: &str) -> String {
     match p {
         CallPhase::Idle => "Kein Gespräch".into(),
-        CallPhase::Ringing => "Claude ruft an".into(),
+        CallPhase::Ringing => format!("{name} ruft an"),
         CallPhase::Connecting => "Verbinde …".into(),
-        CallPhase::Speaking => "Claude spricht".into(),
-        CallPhase::Listening => "Claude hört zu".into(),
-        CallPhase::Thinking => "Claude denkt nach".into(),
+        CallPhase::Speaking => format!("{name} spricht"),
+        CallPhase::Listening => format!("{name} hört zu"),
+        CallPhase::Thinking => format!("{name} denkt nach"),
         CallPhase::Ended(t) => format!("Beendet · {t}"),
     }
 }
@@ -218,15 +226,19 @@ fn state_card(s: &Main, p: &Palette) -> El {
         .key("call-top")
         .w_full()
         .center_y()
-        .justify_between()
-        .child(
-            text(phase_text(&vm.phase))
-                .key("call-state")
-                .font(font::TITLE)
-                .color(p.text)
-                .shrink()
-                .truncate(),
-        );
+        .gap(space::S2 + 2.0);
+    if vm.phase != CallPhase::Idle {
+        top = top.child(mark(&vm.agent, 28.0));
+    }
+    top = top.child(
+        text(phase_text(&vm.phase, &vm.agent.name))
+            .key("call-state")
+            .font(font::TITLE)
+            .color(p.text)
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate(),
+    );
     if vm.muted && vm.in_call() {
         top = top.child(
             row()
@@ -304,7 +316,7 @@ fn transcript(vm: &CallVm, p: &Palette) -> El {
         );
     }
     for (i, l) in vm.lines.iter().enumerate() {
-        list = list.child(line_view(&format!("line-{i}"), l, p));
+        list = list.child(line_view(&format!("line-{i}"), l, &vm.agent.name, p));
     }
     col()
         .key("transcript")
@@ -326,11 +338,12 @@ fn transcript(vm: &CallVm, p: &Palette) -> El {
         )
 }
 
-/// Eine Zeile der Mitschrift: wer spricht, der Text, unterbrochene Zeilen markiert.
-pub fn line_view(key: &str, l: &Line, p: &Palette) -> El {
-    let who_color = if l.claude { p.accent } else { p.green };
+/// Eine Zeile der Mitschrift: wer spricht (`name` ist der Anrufer), der Text, unterbrochene
+/// Zeilen markiert.
+pub fn line_view(key: &str, l: &Line, name: &str, p: &Palette) -> El {
+    let who_color = if l.assistant { p.accent } else { p.green };
     let mut head = row().key("head").gap(space::S2).center_y().child(
-        text(if l.claude { "Claude" } else { "Du" })
+        text(if l.assistant { name } else { "Du" })
             .key("who")
             .font(font::SMALL)
             .color(who_color),

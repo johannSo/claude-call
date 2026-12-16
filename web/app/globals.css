@@ -104,6 +104,7 @@ code, .mono { font-family: var(--font-mono); font-size: 0.86em; }
   display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 16px; align-items: center;
   padding: 14px 2px; border-bottom: 1px solid var(--line);
 }
+.row.with-logo { grid-template-columns: auto minmax(0, 1fr) auto; gap: 14px; }
 .row .title { font-weight: 600; }
 .row .sub { color: var(--ink-3); font-size: var(--step--1); margin-top: 2px; }
 a.row { text-decoration: none; }
@@ -194,10 +195,30 @@ input[type="range"] { width: 100%; accent-color: var(--ink); }
 .line .idle-copy { color: #b7c1cc; max-width: 62ch; }
 .line .idle-copy code { color: #e9eef3; background: rgba(255,255,255,.07); padding: 2px 6px; border-radius: 4px; }
 
+/* ---------- logo of the calling harness ---------- */
+/* Always on a white tile: the official marks are made for light ground, most are plain black. */
+.agent-logo {
+  width: var(--size); height: var(--size); flex: none;
+  display: grid; place-items: center; overflow: hidden;
+  border-radius: calc(var(--size) * .26); background: white; color: var(--ink);
+  box-shadow: inset 0 0 0 1px var(--line-soft);
+  font-weight: 600; font-size: calc(var(--size) * .44); line-height: 1;
+}
+.agent-logo.round { border-radius: 50%; }
+.agent-logo.on-dark { background: #101216; box-shadow: none; }
+.agent-logo.letter { background: var(--line-soft); box-shadow: none; }
+.agent-logo > * { width: 62%; height: 62%; display: block; }
+.caller-name { display: inline-flex; align-items: center; gap: 8px; }
+/* During a call the caller's logo sits in the lamp, the state glows around it. */
+.line-lamp.caller { background: none; }
+.line[data-state] .line-lamp.caller { box-shadow: 0 0 0 4px var(--c), 0 0 40px color-mix(in srgb, var(--c) 55%, transparent); }
+.line[data-state="speaking"] .line-lamp.caller, .line[data-state="thinking"] .line-lamp.caller { animation-name: breathe-caller; }
+@keyframes breathe-caller { 0%, 100% { box-shadow: 0 0 0 4px var(--c), 0 0 18px color-mix(in srgb, var(--c) 35%, transparent); } 50% { box-shadow: 0 0 0 4px var(--c), 0 0 52px color-mix(in srgb, var(--c) 70%, transparent); } }
+
 /* ---------- transcript ---------- */
 .transcript { display: grid; gap: 14px; }
-.utt { display: grid; grid-template-columns: 76px minmax(0, 1fr); gap: 14px; align-items: baseline; }
-.utt .who { font-size: var(--step--1); font-weight: 600; color: var(--ink-3); text-align: right; }
+.utt { display: grid; grid-template-columns: 88px minmax(0, 1fr); gap: 14px; align-items: baseline; }
+.utt .who { font-size: var(--step--1); font-weight: 600; color: var(--ink-3); text-align: right; overflow-wrap: anywhere; }
 .utt .text { max-width: 68ch; }
 .utt.user .who { color: var(--signal); }
 .utt.interrupted .text::after { content: " (unterbrochen)"; color: var(--ink-3); font-size: var(--step--1); }
